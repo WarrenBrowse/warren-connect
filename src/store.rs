@@ -444,8 +444,16 @@ pub struct SubscriptionStatus {
     pub expires_at_unix: Option<i64>,
 }
 
-/// Reads a wallet's subscription standing. Read-only query on the Warren API
-/// database (`SELECT`-only role). A missing row means never paid.
+/// Reads a wallet's subscription standing on the Warren API database. A
+/// missing row means never paid.
+///
+/// The broker's role holds no `SELECT` on `subscriptions`: this host also
+/// holds the forum handle key, so a role able to list the wallets could link
+/// every forum account to its wallet. It calls the SECURITY DEFINER point
+/// lookup `public.forum_subscription_status` instead (installed by
+/// warren-stack `scripts/ops/harden-db-roles.sql`), which answers for one
+/// wallet the caller already knows. The function COALESCEs `active`, so a
+/// NULL `expires_at` cannot panic the decode under `panic = "abort"`.
 ///
 /// # Errors
 /// Propagates sqlx errors.
@@ -453,15 +461,10 @@ pub async fn subscription_status(
     warren_pool: &PgPool,
     pubkey_ss58: &str,
 ) -> Result<SubscriptionStatus, sqlx::Error> {
-    // COALESCE guards a NULL `expires_at` from panicking under `panic = "abort"`.
-    let row = sqlx::query(
-        "SELECT COALESCE(expires_at > now(), false) AS active, \
-                EXTRACT(EPOCH FROM expires_at)::bigint AS expires_unix \
-         FROM subscriptions WHERE pubkey_ss58 = $1",
-    )
-    .bind(pubkey_ss58)
-    .fetch_optional(warren_pool)
-    .await?;
+    let row = sqlx::query("SELECT active, expires_unix FROM public.forum_subscription_status($1)")
+        .bind(pubkey_ss58)
+        .fetch_optional(warren_pool)
+        .await?;
     Ok(match row {
         Some(r) => SubscriptionStatus {
             ever_paid: true,
@@ -1537,5 +1540,98 @@ laisse passer ?', NULL),
                 .await
                 .expect("survivors");
         assert_eq!(survivors, vec!["ext_fresh".to_owned()]);
+    }
+
+    /// The forum host also holds the handle key, so the broker's role must not
+    /// be able to list wallets: it reads one wallet's standing through the
+    /// SECURITY DEFINER function `public.forum_subscription_status` and holds
+    /// no SELECT on `subscriptions`. The fixture is the function as
+    /// warren-stack's `scripts/ops/harden-db-roles.sql` installs it.
+    #[sqlx::test]
+    async fn subscription_status_reads_through_the_point_lookup_without_table_access(
+        pool_opts: sqlx::postgres::PgPoolOptions,
+        connect: sqlx::postgres::PgConnectOptions,
+    ) {
+        let owner = pool_opts
+            .clone()
+            .connect_with(connect.clone())
+            .await
+            .expect("owner pool");
+        for stmt in [
+            "CREATE TABLE public.subscriptions (pubkey_ss58 text PRIMARY KEY, expires_at timestamptz)",
+            "INSERT INTO public.subscriptions VALUES \
+                ('5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY', now() + interval '30 days'), \
+                ('5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty', now() - interval '30 days'), \
+                ('5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y', NULL)",
+            "CREATE OR REPLACE FUNCTION public.forum_subscription_status(p text) \
+             RETURNS TABLE(active boolean, expires_unix bigint) \
+             LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $body$ \
+                 SELECT COALESCE(s.expires_at > now(), false), \
+                        EXTRACT(EPOCH FROM s.expires_at)::bigint \
+                 FROM public.subscriptions s WHERE s.pubkey_ss58 = p $body$",
+            "REVOKE ALL ON FUNCTION public.forum_subscription_status(text) FROM PUBLIC",
+            "DO $$ BEGIN \
+                 IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'connect_status_probe') THEN \
+                     CREATE ROLE connect_status_probe NOLOGIN; \
+                 END IF; \
+             END $$",
+            "GRANT EXECUTE ON FUNCTION public.forum_subscription_status(text) TO connect_status_probe",
+        ] {
+            sqlx::query(stmt).execute(&owner).await.expect(stmt);
+        }
+        let broker = pool_opts
+            .after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    sqlx::Executor::execute(conn, "SET ROLE connect_status_probe").await?;
+                    Ok(())
+                })
+            })
+            .connect_with(connect)
+            .await
+            .expect("broker pool");
+        assert!(
+            sqlx::query("SELECT pubkey_ss58 FROM public.subscriptions")
+                .fetch_all(&broker)
+                .await
+                .is_err(),
+            "the fixture must deny the broker the table, or this test proves nothing"
+        );
+
+        let active =
+            subscription_status(&broker, "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY")
+                .await
+                .expect("an active wallet reads through the function");
+        assert!(active.ever_paid && active.active);
+        assert!(
+            active
+                .expires_at_unix
+                .is_some_and(|t| t > chrono::Utc::now().timestamp())
+        );
+
+        let lapsed =
+            subscription_status(&broker, "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty")
+                .await
+                .expect("lapsed");
+        assert!(lapsed.ever_paid && !lapsed.active);
+        assert!(lapsed.expires_at_unix.is_some());
+
+        let undated =
+            subscription_status(&broker, "5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y")
+                .await
+                .expect("undated");
+        assert_eq!(
+            undated,
+            SubscriptionStatus {
+                ever_paid: true,
+                active: false,
+                expires_at_unix: None,
+            }
+        );
+
+        let unknown =
+            subscription_status(&broker, "5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy")
+                .await
+                .expect("unknown");
+        assert_eq!(unknown, SubscriptionStatus::default());
     }
 }
