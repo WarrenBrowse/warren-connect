@@ -132,11 +132,20 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny@0.19.4
-      - name: cargo deny (advisories, bans, licenses, sources)
+      - name: cargo deny (bans, licenses, sources)
         run: |
           set -euo pipefail
           cargo deny --version
           rm -rf ~/.cargo/advisory-dbs
           mkdir -p ~/.cargo/advisory-dbs
           cp -R advisory-db ~/.cargo/advisory-dbs/advisory-db-3157b0e258782691
-          cargo deny check --disable-fetch advisories bans licenses sources
+          cargo deny check --disable-fetch bans licenses sources
+      # A push owns the advisories of the dependencies it changes. One
+      # published upstream against an unchanged lock is reported once, as an
+      # issue, by advisory-watch.yml, instead of reddening every unrelated push.
+      - name: did this push change the dependency set
+        id: deps
+        run: bash scripts/ci/deps_changed.sh "${{ github.event.before || github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
+      - name: cargo deny check advisories
+        continue-on-error: ${{ steps.deps.outputs.changed != 'true' }}
+        run: cargo deny check --disable-fetch advisories

@@ -1,0 +1,46 @@
+name: Advisory watch
+
+# A new RUSTSEC advisory against a crate this service builds lands without any
+# push here. This scans the lock every day and keeps one issue per unaccepted
+# advisory (label advisory-watch): opened once, closed by the scan that stops
+# seeing it. The run stays green whatever it finds, and is red only when a scan
+# cannot be read (shared contract: warren-workspace shared/ci/README.md).
+
+on:
+  schedule:
+    - cron: "29 5 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: advisory-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: advisory watch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: scan the lock and sync the advisory issues
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # cargo audit exits 1 on a finding; the script reads the report.
+          cargo audit --json --file Cargo.lock > "$RUNNER_TEMP/audit.json" || true
+          # The crates actually built: the lock also lists sqlx's unused
+          # drivers (rsa, libsqlite3-sys), which cargo-deny rightly ignores.
+          cargo tree --locked --workspace --target all -e normal,build,dev \
+            --prefix none --format '{p}' > "$RUNNER_TEMP/tree.txt"
+          python3 scripts/ci/advisory_watch.py --scope cargo-main \
+            --accept-from deny.toml --accept-from .cargo/audit.toml \
+            --cargo-audit "Cargo.lock=$RUNNER_TEMP/audit.json" --graph "$RUNNER_TEMP/tree.txt"
