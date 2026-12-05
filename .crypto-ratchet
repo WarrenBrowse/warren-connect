@@ -1,0 +1,9 @@
+# Crypto ratchet of warren-connect: the identifiers that carry an algorithm name and
+# the literal key, signature and ciphertext lengths in shipped code (plan rules
+# R11 and R12, warren-privacy-plans/PLAN-crypto-agility-post-quantum.md).
+# The shared pre-commit hook counts every commit against these lines
+# (workspace scripts/crypto-inventory-check.sh --gate). A line only goes down:
+# lower it in the commit that lowers the count. An `open` line is an overrun
+# that existed when it was written, with its cause and its fix; it may only
+# shrink, and the workspace check stays red while one exists.
+ratchet warren-connect algorithm-names 1 fixed-lengths 17
