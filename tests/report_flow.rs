@@ -50,6 +50,9 @@ struct StubState {
     sync_username_override: Option<String>,
     /// Makes the upload answer 422.
     upload_fails: bool,
+    /// Makes the upload answer 413, as the forum's nginx does to a body past
+    /// its `client_max_body_size`.
+    upload_too_large: bool,
     /// Makes the topic creation answer 500.
     topic_fails: bool,
     /// Makes the topic creation answer 422 the way Discourse refuses a first
@@ -127,6 +130,13 @@ async fn stub_upload(
     });
     if s.upload_fails {
         return (StatusCode::UNPROCESSABLE_ENTITY, "rejected").into_response();
+    }
+    if s.upload_too_large {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "413 Request Entity Too Large",
+        )
+            .into_response();
     }
     Json(serde_json::json!({"short_url": "upload://report.log"})).into_response()
 }
@@ -806,6 +816,50 @@ async fn a_failed_upload_creates_no_topic_and_a_failed_topic_is_a_502() {
         .expect("response");
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(ops(&stub), vec!["sync_sso", "topic_create"]);
+}
+
+#[tokio::test]
+async fn logs_the_forum_refuses_as_too_large_answer_413_so_the_report_can_go_without_them() {
+    // The app answers a 413 with "send without logs"; a 502 told the reporter
+    // to retry a refusal that was certain to repeat, and the report was lost.
+    let stub = Arc::new(StubState {
+        upload_too_large: true,
+        ..Default::default()
+    });
+    let url = spawn_stub(stub.clone()).await;
+    let key = signer(10);
+    let state = test_state(Some(&url), Some(&key), 3);
+
+    let with_logs = warren_connect::routes::router(state.clone())
+        .oneshot(signed_report(
+            &key,
+            &report_body(Some(REPORT)),
+            [10; 16],
+            now_unix(),
+        ))
+        .await
+        .expect("response");
+    assert_eq!(with_logs.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        ops(&stub),
+        vec!["sync_sso", "upload"],
+        "no topic without its logs"
+    );
+
+    let without_logs = warren_connect::routes::router(state)
+        .oneshot(signed_report(
+            &key,
+            &report_body(None),
+            [11; 16],
+            now_unix(),
+        ))
+        .await
+        .expect("response");
+    assert_eq!(
+        without_logs.status(),
+        StatusCode::CREATED,
+        "the refused attempt must leave the wallet a report to send"
+    );
 }
 
 #[tokio::test]

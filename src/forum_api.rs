@@ -51,6 +51,12 @@ impl From<ForumApiError> for AuthError {
         // The coarse Display (op + status only) is safe to log; the caller
         // gets an opaque 502.
         tracing::error!(error = %err, "discourse api call failed");
+        // A body the forum refuses as too large is refused again on every
+        // retry: the app answers 413 with "send without logs", and would
+        // answer a 502 with "try again later", losing the report.
+        if matches!(err, ForumApiError::Status { status: 413, .. }) {
+            return AuthError::PayloadTooLarge;
+        }
         AuthError::Forum
     }
 }
