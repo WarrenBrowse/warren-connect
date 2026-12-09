@@ -29,7 +29,7 @@ use warren_contract::auth_v2::{
     AUDIENCE_FORUM, AuthV2Error, LoginRequest, SESSION_TTL_SECS, SessionGrant, grant_session,
     parse_session_id, verify_request_tag,
 };
-use warren_contract::ss58::AccountAddress;
+use warren_contract::ss58::{ACCOUNT_ID_LEN, AccountAddress};
 use zeroize::Zeroizing;
 
 use crate::error::AuthError;
@@ -114,11 +114,14 @@ pub struct StoredKeySet {
     pub closed: bool,
 }
 
+/// An account's id, the 32 bytes its address encodes.
+type AccountId = [u8; ACCOUNT_ID_LEN];
+
 /// One live session.
 #[derive(Clone)]
 struct Session {
     subject: String,
-    account_id: [u8; 32],
+    account_id: AccountId,
     expires_at: u64,
 }
 
@@ -225,14 +228,14 @@ impl SessionTable {
 /// that failed is not.
 #[derive(Debug, Default)]
 pub struct KeySetCache {
-    held: Mutex<HashMap<[u8; 32], KeySetRead>>,
+    held: Mutex<HashMap<AccountId, KeySetRead>>,
 }
 
 /// What a read answered, and the second it was read at.
 type KeySetRead = (Option<StoredKeySet>, u64);
 
 impl KeySetCache {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], KeySetRead>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<AccountId, KeySetRead>> {
         self.held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -242,14 +245,14 @@ impl KeySetCache {
     /// [`KEY_SET_CACHE_SECS`] before `now_unix`, if anything: `Some(None)`
     /// is a recent "no key set".
     #[must_use]
-    pub fn get(&self, account: &[u8; 32], now_unix: u64) -> Option<Option<StoredKeySet>> {
+    pub fn get(&self, account: &AccountId, now_unix: u64) -> Option<Option<StoredKeySet>> {
         let held = self.lock();
         let (stored, read_at) = held.get(account)?;
         (now_unix.saturating_sub(*read_at) < KEY_SET_CACHE_SECS).then(|| stored.clone())
     }
 
     /// Remembers the answer read for `account` at `now_unix`.
-    pub fn put(&self, account: [u8; 32], stored: Option<StoredKeySet>, now_unix: u64) {
+    pub fn put(&self, account: AccountId, stored: Option<StoredKeySet>, now_unix: u64) {
         let mut held = self.lock();
         held.retain(|_, (_, read_at)| now_unix.saturating_sub(*read_at) < KEY_SET_CACHE_SECS);
         if held.len() < KEY_SET_CACHE_ENTRIES || held.contains_key(&account) {
