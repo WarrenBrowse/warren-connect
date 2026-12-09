@@ -15,10 +15,12 @@
 //! wallet signature is refused with `update_required`, unless the operator
 //! rolls the rule back ([`V1Policy`]).
 //!
-//! This broker cannot see a device revocation or an account move, which
-//! warren-api records: a session granted here lives to its expiry
-//! ([`SESSION_TTL_SECS`]) through either. A move is refused at the next
-//! login (`account_closed`).
+//! A session is held to what warren-api records on every use: the route's
+//! admission reads the account's key set (a moved account answers
+//! `account_closed`) and, when the login named a device, asks the registry
+//! whether that device was revoked (`session_expired`). Neither answer is
+//! cached, and a read that fails refuses the request, so a session never
+//! outlives a move or a revocation by more than the request in flight.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -29,6 +31,7 @@ use warren_contract::auth_v2::{
     AUDIENCE_FORUM, AuthV2Error, LoginRequest, SESSION_TTL_SECS, SessionGrant, grant_session,
     parse_session_id, verify_request_tag,
 };
+use warren_contract::dto::DeviceId;
 use warren_contract::ss58::{ACCOUNT_ID_LEN, AccountAddress};
 use zeroize::Zeroizing;
 
@@ -55,8 +58,8 @@ const MAX_SESSIONS_PER_ACCOUNT: usize = 8;
 /// memory. A login names any address it likes before it proves anything, so
 /// without this a flood naming one registered account would cost a database
 /// read per request. A budget per account would instead let anybody lock
-/// that account out. A succession or a move reaches this broker at most
-/// this late, well inside the life of a session already granted.
+/// that account out. A succession or a move reaches a login at most this
+/// late; a session's use reads the key set uncached.
 pub const KEY_SET_CACHE_SECS: u64 = 30;
 
 /// Key sets the cache holds. Past it a read is simply not remembered.
@@ -122,6 +125,7 @@ type AccountId = [u8; ACCOUNT_ID_LEN];
 struct Session {
     subject: String,
     account_id: AccountId,
+    device: Option<DeviceId>,
     expires_at: u64,
 }
 
@@ -162,7 +166,8 @@ impl SessionTable {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Records a session of `address` until `expires_at`.
+    /// Records a session of `address`, from `device` when its login named
+    /// one, until `expires_at`.
     ///
     /// # Errors
     /// [`AuthError::RateLimited`] when the table is full of live sessions.
@@ -170,6 +175,7 @@ impl SessionTable {
         &self,
         id: [u8; SESSION_ID_LEN],
         address: &AccountAddress,
+        device: Option<DeviceId>,
         expires_at: u64,
         now_unix: u64,
     ) -> Result<(), AuthError> {
@@ -196,6 +202,7 @@ impl SessionTable {
             Session {
                 subject,
                 account_id: *address.id(),
+                device,
                 expires_at,
             },
         );
@@ -208,18 +215,26 @@ impl SessionTable {
         self.lock().len()
     }
 
-    /// The identity of a session still live at `now_unix`.
-    fn identity(&self, id: &[u8; SESSION_ID_LEN], now_unix: u64) -> Option<VerifiedIdentity> {
+    /// The identity of a session still live at `now_unix`, and the device
+    /// its login named.
+    fn identity(
+        &self,
+        id: &[u8; SESSION_ID_LEN],
+        now_unix: u64,
+    ) -> Option<(VerifiedIdentity, Option<DeviceId>)> {
         let mut live = self.lock();
         let session = live.get(id)?;
         if session.expires_at < now_unix {
             live.remove(id);
             return None;
         }
-        Some(VerifiedIdentity {
-            pubkey: session.account_id,
-            pubkey_ss58: session.subject.clone(),
-        })
+        Some((
+            VerifiedIdentity {
+                pubkey: session.account_id,
+                pubkey_ss58: session.subject.clone(),
+            },
+            session.device,
+        ))
     }
 }
 
@@ -383,6 +398,12 @@ impl PendingLogin {
         &self.address
     }
 
+    /// The device the login names, which its session is bound to.
+    #[must_use]
+    pub const fn device(&self) -> Option<DeviceId> {
+        self.request.device_id
+    }
+
     /// The login's nonce, spent once the login verifies.
     #[must_use]
     pub fn nonce_hex(&self) -> &str {
@@ -486,7 +507,7 @@ impl AuthV2 {
     ) -> Result<SessionGrant, AuthError> {
         let expires_at = now_unix.saturating_add(SESSION_TTL_SECS);
         self.sessions
-            .insert(id, login.address(), expires_at, now_unix)?;
+            .insert(id, login.address(), login.device(), expires_at, now_unix)?;
         Ok(grant_session(
             self.secret.as_slice(),
             AUDIENCE_FORUM,
@@ -530,12 +551,13 @@ impl AuthV2 {
             AuthV2Error::Malformed => AuthError::Header,
             _ => AuthError::Signature,
         })?;
-        let identity = self
+        let (identity, device) = self
             .sessions
             .identity(&headers.session_id, now_unix)
             .ok_or(AuthError::SessionExpired)?;
         Ok(VerifiedRequest::from_session(
             identity,
+            device,
             headers.nonce_hex.clone(),
             headers.timestamp,
         ))
@@ -569,7 +591,7 @@ mod tests {
         for i in 0..=MAX_SESSIONS_PER_ACCOUNT {
             let i = u8::try_from(i).expect("small");
             table
-                .insert([i; 16], &address(1), 2_000 + u64::from(i), 1_000)
+                .insert([i; 16], &address(1), None, 2_000 + u64::from(i), 1_000)
                 .expect("room");
         }
         assert_eq!(table.held(), MAX_SESSIONS_PER_ACCOUNT);
@@ -581,13 +603,24 @@ mod tests {
     fn a_session_is_refused_after_its_expiry_and_forgotten() {
         let table = SessionTable::default();
         table
-            .insert([7; 16], &address(2), 1_100, 1_000)
+            .insert(
+                [7; 16],
+                &address(2),
+                Some(DeviceId::from_bytes([9; 16])),
+                1_100,
+                1_000,
+            )
             .expect("room");
-        let identity = table
+        let (identity, device) = table
             .identity(&[7; 16], 1_100)
             .expect("live at its last second");
         assert_eq!(identity.pubkey, [2; 32]);
         assert_eq!(identity.pubkey_ss58, address(2).encode());
+        assert_eq!(
+            device,
+            Some(DeviceId::from_bytes([9; 16])),
+            "the login's device"
+        );
         assert!(table.identity(&[7; 16], 1_101).is_none());
         assert_eq!(table.held(), 0);
     }
@@ -596,17 +629,17 @@ mod tests {
     fn a_full_table_refuses_a_new_session_and_takes_one_once_a_session_ends() {
         let table = SessionTable::with_max(2);
         table
-            .insert([1; 16], &address(1), 1_100, 1_000)
+            .insert([1; 16], &address(1), None, 1_100, 1_000)
             .expect("room");
         table
-            .insert([2; 16], &address(2), 1_200, 1_000)
+            .insert([2; 16], &address(2), None, 1_200, 1_000)
             .expect("room");
         assert_eq!(
-            table.insert([3; 16], &address(3), 1_300, 1_000),
+            table.insert([3; 16], &address(3), None, 1_300, 1_000),
             Err(AuthError::RateLimited)
         );
         table
-            .insert([3; 16], &address(3), 1_300, 1_101)
+            .insert([3; 16], &address(3), None, 1_300, 1_101)
             .expect("the first session ended, its place is free");
     }
 

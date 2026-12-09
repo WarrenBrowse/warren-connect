@@ -2973,81 +2973,145 @@ fn header_drift(headers: &HeaderMap, now_unix: u64) -> u64 {
 }
 
 /// Admits a verified request past the route's gate: a `/v1` signature is
-/// first held to [`V1Policy`] and to its account's key set, then the nonce
-/// is spent.
+/// first held to [`V1Policy`] and to its account's key set, a session to
+/// its account's standing and its device's, then the nonce is spent.
 ///
-/// The key set read sits here, past the gate, rather than in
-/// [`authenticate`]: a wallet that costs nothing to mint is stopped by the
-/// gate (never paid, no forum link) and orders no read. It runs in `gate`,
-/// the bulkhead of the route's other reads, and an account found
-/// unregistered is answered from memory for a short while. A moved account
-/// is refused whatever the rule, the rollback included: its address now
-/// belongs to nobody.
+/// The reads sit here, past the gate, rather than in [`authenticate`]: a
+/// wallet that costs nothing to mint is stopped by the gate (never paid, no
+/// forum link) and orders no read. They run in `gate`, the bulkhead of the
+/// route's other reads. A moved account is refused whatever the rule, the
+/// rollback included: its address now belongs to nobody.
 ///
-/// A key set that cannot be read admits the signature: it is still a valid
-/// proof of the wallet, the routes that read only the forum database must
-/// not fall with the Warren one, and staff need the forum most during an
-/// outage. What that costs is a hybrid-only account accepted under `/v1`
-/// while the Warren database is unreachable.
+/// Both fail closed. A `/v1` signature whose key set cannot be read is
+/// refused, since nothing then says whether its account went hybrid-only;
+/// an account found unregistered is answered from memory for a short while,
+/// which is a recorded answer and no guess. A session whose account or
+/// device cannot be read is refused too. What that costs is the signed
+/// routes, staff included, while the Warren database is unreachable.
 ///
 /// # Errors
 /// [`AuthError::UpdateRequired`] for a `/v1` signature the rule refuses,
-/// [`AuthError::AccountClosed`] for a moved account, [`AuthError::Nonce`] as
-/// [`VerifiedRequest::admit`].
+/// [`AuthError::AccountClosed`] for a moved account,
+/// [`AuthError::SessionExpired`] for a session of a revoked device or of an
+/// account with no key set, [`AuthError::Forum`] when a read fails or its
+/// gate is full, [`AuthError::Nonce`] as [`VerifiedRequest::admit`].
 async fn admit_signed(
     state: &AppState,
     request: &VerifiedRequest,
     gate: &crate::gate::GateLimiter,
 ) -> Result<Admitted, AuthError> {
-    if request.scheme == Scheme::V1 {
-        let policy = state.auth_v2.v1_policy;
-        if policy == V1Policy::RefuseAll {
-            return Err(AuthError::UpdateRequired);
-        }
-        if let Some(stored) = v1_key_set(state, &request.identity, gate).await {
-            if stored.closed {
-                return Err(AuthError::AccountClosed);
-            }
-            if stored.hybrid_only && policy == V1Policy::PerAccount {
+    match request.scheme {
+        Scheme::V1 => {
+            let policy = state.auth_v2.v1_policy;
+            if policy == V1Policy::RefuseAll {
                 return Err(AuthError::UpdateRequired);
             }
+            if let Some(stored) = v1_key_set(state, &request.identity, gate).await? {
+                if stored.closed {
+                    return Err(AuthError::AccountClosed);
+                }
+                if stored.hybrid_only && policy == V1Policy::PerAccount {
+                    return Err(AuthError::UpdateRequired);
+                }
+            }
         }
+        Scheme::Session => session_standing(state, request, gate).await?,
     }
     request.admit(&state.nonces, now_unix())
 }
 
-/// The key set of the account behind a `/v1` signature, if it registered
-/// one and it could be read: `None` for an account with none, and for a
-/// read that failed or found its gate full.
+/// The key set of the account behind a `/v1` signature: `None` for an
+/// account that registered none.
+///
+/// # Errors
+/// [`AuthError::Forum`] when the read fails or finds its gate full.
 async fn v1_key_set(
     state: &AppState,
     identity: &crate::verify::VerifiedIdentity,
     gate: &crate::gate::GateLimiter,
-) -> Option<crate::auth_v2::StoredKeySet> {
+) -> Result<Option<crate::auth_v2::StoredKeySet>, AuthError> {
     if state.gates.unregistered.holds(&identity.pubkey, now_unix()) {
-        return None;
+        return Ok(None);
     }
     let started = state.gates.unregistered.start_read();
     match gate
         .run(state.identity.key_set(&identity.pubkey_ss58))
         .await
     {
-        Ok(Ok(Some(stored))) if stored.kind == KeyHolder::Account.text_id() => Some(stored),
+        Ok(Ok(Some(stored))) if stored.kind == KeyHolder::Account.text_id() => Ok(Some(stored)),
         Ok(Ok(_)) => {
             state
                 .gates
                 .unregistered
                 .record(identity.pubkey, started, now_unix());
-            None
+            Ok(None)
         }
         Ok(Err(err)) => {
             tracing::warn!(
                 kind = sqlx_error_kind(&err),
-                "key set lookup failed: wallet signature admitted"
+                "key set lookup failed: wallet signature refused"
             );
-            None
+            Err(AuthError::Forum)
         }
-        Err(GateBusy) => None,
+        Err(GateBusy) => Err(AuthError::Forum),
+    }
+}
+
+/// Holds a session to what warren-api records now: its account still has
+/// an open key set, and the device its login named is not revoked. Read
+/// uncached on every use, so a move or a revocation ends the session at its
+/// next request.
+///
+/// # Errors
+/// [`AuthError::AccountClosed`] for a moved account,
+/// [`AuthError::SessionExpired`] for an account with no key set or a
+/// revoked device (the client logs in again, and that login answers the
+/// account's state), [`AuthError::Forum`] when a read fails or its gate is
+/// full.
+async fn session_standing(
+    state: &AppState,
+    request: &VerifiedRequest,
+    gate: &crate::gate::GateLimiter,
+) -> Result<(), AuthError> {
+    let stored = match gate
+        .run(state.identity.key_set(&request.identity.pubkey_ss58))
+        .await
+    {
+        Ok(Ok(stored)) => stored,
+        Ok(Err(err)) => {
+            tracing::warn!(
+                kind = sqlx_error_kind(&err),
+                "key set lookup failed: session refused"
+            );
+            return Err(AuthError::Forum);
+        }
+        Err(GateBusy) => return Err(AuthError::Forum),
+    };
+    match stored {
+        Some(stored) if stored.kind == KeyHolder::Account.text_id() => {
+            if stored.closed {
+                return Err(AuthError::AccountClosed);
+            }
+        }
+        _ => return Err(AuthError::SessionExpired),
+    }
+    let Some(device) = request.session_device() else {
+        return Ok(());
+    };
+    match gate.run(state.identity.device_revoked(device)).await {
+        Ok(Ok(false)) => Ok(()),
+        Ok(Ok(true)) => {
+            tracing::info!("session refused: its device was revoked");
+            Err(AuthError::SessionExpired)
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                kind = sqlx_error_kind(&err),
+                "device lookup failed: session refused"
+            );
+            Err(AuthError::Forum)
+        }
+        Err(GateBusy) => Err(AuthError::Forum),
     }
 }
 

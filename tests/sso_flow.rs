@@ -2487,9 +2487,11 @@ async fn a_warren_database_outage_answers_a_retryable_error_and_leaves_the_login
 }
 
 #[tokio::test]
-async fn an_allowlisted_wallet_signs_in_while_the_warren_database_is_down() {
-    // Staff pass on the allowlist, which no minted wallet is on: an outage is
-    // when operators need their forum most.
+async fn an_allowlisted_wallet_waits_for_the_warren_database_like_any_other() {
+    // Staff pass the paywall on the allowlist, which no minted wallet is on,
+    // but a `/v1` signature is still held to its account's key set: with the
+    // Warren database down nothing says whether the account went
+    // hybrid-only, so the login is refused (fail closed) and left pending.
     let (key, ss58) = paid_signer();
     let state = build_state(Setup {
         admins: &ss58,
@@ -2501,7 +2503,15 @@ async fn an_allowlisted_wallet_signs_in_while_the_warren_database_is_down() {
 
     let answer = send(&app, signed_bound_login(&key, &page.sid(), [0xa9; 16])).await;
 
-    assert_eq!(answer.status, 200, "{}", answer.body_utf8);
+    assert_eq!(
+        (answer.status, answer.body_utf8.as_str()),
+        (502, "forum backend error")
+    );
+    let status = send(&app, status_request(&page.sid(), Some(&page.cookie()))).await;
+    assert_eq!(status.body_utf8, r#"{"status":"pending"}"#);
+    memory(&state).warren_db.set_down(false);
+    let retry = send(&app, signed_bound_login(&key, &page.sid(), [0xaa; 16])).await;
+    assert_eq!(retry.status, 200, "{}", retry.body_utf8);
 }
 
 #[tokio::test]
@@ -3376,12 +3386,23 @@ fn registered_account() -> (HolderKeys, String, StoredKeySet) {
 }
 
 fn login_body(holder: &HolderKeys, subject: &str, audience: &str, nonce: [u8; 16]) -> String {
+    login_body_on(holder, subject, None, audience, nonce)
+}
+
+/// A login of `subject` from `device`, `None` for a holder that names none.
+fn login_body_on(
+    holder: &HolderKeys,
+    subject: &str,
+    device: Option<&warren_contract::dto::DeviceId>,
+    audience: &str,
+    nonce: [u8; 16],
+) -> String {
     let login = sign_login(
         holder.login(),
         &LoginFields {
             kind: KeyHolder::Account,
             subject,
-            device: None,
+            device,
             audience,
             timestamp: unix_now(),
             nonce,
@@ -3499,7 +3520,7 @@ async fn a_session_past_its_expiry_or_unknown_is_answered_session_expired() {
     state
         .auth_v2
         .sessions
-        .insert([0xe1; 16], &address, expired_at, now - 100)
+        .insert([0xe1; 16], &address, None, expired_at, now - 100)
         .expect("room");
     let expired = SessionCredential::from_grant(
         &grant_session(&V3_SECRET, AUDIENCE_FORUM, &[0xe1; 16], expired_at),
@@ -3773,7 +3794,7 @@ async fn a_stored_key_set_this_build_cannot_decode_is_a_server_failure() {
 }
 
 #[tokio::test]
-async fn a_wallet_signature_is_admitted_while_the_key_sets_cannot_be_read() {
+async fn a_wallet_signature_is_refused_while_the_key_sets_cannot_be_read() {
     let (_, _, stored) = registered_account();
     let state = registered_state(V1Policy::PerAccount, Some(stored));
     let app = router(state.clone());
@@ -3789,7 +3810,110 @@ async fn a_wallet_signature_is_admitted_while_the_key_sets_cannot_be_read() {
 
     assert_eq!(
         (answer.status, answer.body_utf8.as_str()),
-        (200, r#"{"unlinked":true}"#),
-        "a route that reads only the forum database does not fall with the Warren one"
+        (502, "forum backend error"),
+        "a /v1 signature whose account cannot be checked for hybrid-only is not admitted"
+    );
+    assert_eq!(
+        memory(&state)
+            .links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        1,
+        "nothing was unlinked"
+    );
+}
+
+#[tokio::test]
+async fn a_session_of_an_account_that_moved_is_refused_at_its_next_use() {
+    let (holder, ss58, stored) = registered_account();
+    let state = registered_state(V1Policy::PerAccount, Some(stored));
+    let app = router(state.clone());
+    let (key, _) = paid_signer();
+    mark_linked(&state, &key);
+    let session = log_in(&app, login_body(&holder, &ss58, AUDIENCE_FORUM, [0xd1; 16])).await;
+    memory(&state)
+        .key_sets
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(&ss58)
+        .expect("the registered set")
+        .closed = true;
+
+    let answer = send(
+        &app,
+        session_post(&session, "/v1/forum/unlink", "{}", [0xd2; 16]),
+    )
+    .await;
+
+    assert_eq!(
+        (answer.status, answer.body_utf8.as_str()),
+        (401, r#"{"error":"account_closed"}"#)
+    );
+}
+
+#[tokio::test]
+async fn a_session_of_a_revoked_device_is_refused_at_its_next_use() {
+    let (holder, ss58, stored) = registered_account();
+    let state = registered_state(V1Policy::PerAccount, Some(stored));
+    let app = router(state.clone());
+    let (key, _) = paid_signer();
+    mark_linked(&state, &key);
+    let device = warren_contract::dto::DeviceId::from_bytes([0xd3; 16]);
+    let sibling = warren_contract::dto::DeviceId::from_bytes([0xd4; 16]);
+    let revoked = log_in(
+        &app,
+        login_body_on(&holder, &ss58, Some(&device), AUDIENCE_FORUM, [0xd5; 16]),
+    )
+    .await;
+    let kept = log_in(
+        &app,
+        login_body_on(&holder, &ss58, Some(&sibling), AUDIENCE_FORUM, [0xd6; 16]),
+    )
+    .await;
+    memory(&state)
+        .revoked_devices
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(device);
+
+    let refused = send(
+        &app,
+        session_post(&revoked, "/v1/forum/unlink", "{}", [0xd7; 16]),
+    )
+    .await;
+    let served = send(
+        &app,
+        session_post(&kept, "/v1/forum/unlink", "{}", [0xd8; 16]),
+    )
+    .await;
+
+    assert_eq!(
+        (refused.status, refused.body_utf8.as_str()),
+        (401, r#"{"error":"session_expired"}"#)
+    );
+    assert_eq!(served.status, 200, "{}", served.body_utf8);
+}
+
+#[tokio::test]
+async fn a_session_is_refused_while_the_warren_database_is_down() {
+    let (holder, ss58, stored) = registered_account();
+    let state = registered_state(V1Policy::PerAccount, Some(stored));
+    let app = router(state.clone());
+    let (key, _) = paid_signer();
+    mark_linked(&state, &key);
+    let session = log_in(&app, login_body(&holder, &ss58, AUDIENCE_FORUM, [0xd9; 16])).await;
+    memory(&state).warren_db.set_down(true);
+
+    let answer = send(
+        &app,
+        session_post(&session, "/v1/forum/unlink", "{}", [0xda; 16]),
+    )
+    .await;
+
+    assert_eq!(
+        (answer.status, answer.body_utf8.as_str()),
+        (502, "forum backend error"),
+        "a session whose account and device cannot be checked is not admitted"
     );
 }

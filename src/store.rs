@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 use sqlx::Row as _;
+use warren_contract::dto::DeviceId;
 
 use crate::verify::Admitted;
 
@@ -507,6 +508,24 @@ pub async fn key_set(
     }))
 }
 
+/// Whether a device was revoked from another device of its account, on the
+/// Warren API database. An unknown device reads `false`: a session names
+/// the device its login named, and a device the registry never saw has
+/// nothing revoked.
+///
+/// Through the SECURITY DEFINER point lookup `public.forum_device_revoked`
+/// (warren-stack `scripts/ops/harden-db-roles.sql`): it takes the 16-byte id
+/// the session already holds, answers one boolean and names no account.
+///
+/// # Errors
+/// Propagates sqlx errors.
+pub async fn device_revoked(warren_pool: &PgPool, device: &DeviceId) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT public.forum_device_revoked($1)")
+        .bind(device.as_bytes().as_slice())
+        .fetch_one(warren_pool)
+        .await
+}
+
 /// Support lookup: has this handle (public username) ever logged in? The
 /// reverse handle -> pubkey is intentionally gone (no cleartext wallet is
 /// stored); support can only confirm the handle exists.
@@ -630,6 +649,8 @@ pub struct MemoryIdentity {
     pub forum_staff: std::sync::Mutex<Option<std::collections::HashMap<String, bool>>>,
     /// Registered key sets of accounts, by address.
     pub key_sets: std::sync::Mutex<std::collections::HashMap<String, crate::auth_v2::StoredKeySet>>,
+    /// Devices revoked from another device of their account.
+    pub revoked_devices: std::sync::Mutex<std::collections::HashSet<DeviceId>>,
     /// The Warren API database the subscription standing is read from.
     pub warren_db: MemoryDatabase,
     /// The `forum_auth` database the links are read from and written to.
@@ -643,6 +664,7 @@ impl Default for MemoryIdentity {
             links: std::sync::Mutex::default(),
             forum_staff: std::sync::Mutex::default(),
             key_sets: std::sync::Mutex::default(),
+            revoked_devices: std::sync::Mutex::default(),
             warren_db: MemoryDatabase::new(WARREN_POOL_CONNECTIONS as usize),
             forum_db: MemoryDatabase::new(FORUM_POOL_CONNECTIONS as usize),
         }
@@ -763,6 +785,26 @@ impl IdentityStore {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .get(subject)
                             .cloned()
+                    })
+                    .await
+            }
+        }
+    }
+
+    /// Whether `device` was revoked from another device of its account.
+    ///
+    /// # Errors
+    /// Propagates sqlx errors from the Postgres form.
+    pub async fn device_revoked(&self, device: &DeviceId) -> Result<bool, sqlx::Error> {
+        match self {
+            IdentityStore::Postgres { warren, .. } => device_revoked(warren, device).await,
+            IdentityStore::Memory(m) => {
+                m.warren_db
+                    .query(|| {
+                        m.revoked_devices
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .contains(device)
                     })
                     .await
             }
@@ -1774,6 +1816,72 @@ laisse passer ?', NULL),
                 key_set(&broker, subject).await.expect("reads"),
                 expected,
                 "{subject}"
+            );
+        }
+    }
+
+    /// A session's device is checked through the point lookup the broker's
+    /// role can run, with no SELECT on `devices`. The fixture is the table
+    /// as warren-api's migration 20261028_000001 creates it (the columns the
+    /// lookup reads) and the function as warren-stack's `harden-db-roles.sql`
+    /// installs it.
+    #[sqlx::test]
+    async fn device_revoked_reads_through_the_point_lookup_only(
+        pool_opts: sqlx::postgres::PgPoolOptions,
+        connect: sqlx::postgres::PgConnectOptions,
+    ) {
+        let owner = pool_opts
+            .clone()
+            .connect_with(connect.clone())
+            .await
+            .expect("owner pool");
+        for stmt in [
+            "CREATE TABLE public.devices ( \
+                 account_handle BYTEA NOT NULL, device_id BYTEA NOT NULL, revoked_on DATE, \
+                 PRIMARY KEY (account_handle, device_id))",
+            "INSERT INTO public.devices VALUES \
+                 (decode(repeat('aa', 32), 'hex'), decode(repeat('01', 16), 'hex'), current_date), \
+                 (decode(repeat('aa', 32), 'hex'), decode(repeat('02', 16), 'hex'), NULL)",
+            "CREATE OR REPLACE FUNCTION public.forum_device_revoked(p bytea) \
+             RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER \
+             SET search_path = pg_catalog AS $body$ \
+                 SELECT EXISTS (SELECT 1 FROM public.devices d \
+                                WHERE d.device_id = p AND d.revoked_on IS NOT NULL) $body$",
+            "REVOKE ALL ON FUNCTION public.forum_device_revoked(bytea) FROM PUBLIC",
+            "DO $$ BEGIN \
+                 IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'connect_device_probe') THEN \
+                     CREATE ROLE connect_device_probe NOLOGIN; \
+                 END IF; \
+             END $$",
+            "GRANT EXECUTE ON FUNCTION public.forum_device_revoked(bytea) TO connect_device_probe",
+        ] {
+            sqlx::query(stmt).execute(&owner).await.expect(stmt);
+        }
+        let broker = pool_opts
+            .after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    sqlx::Executor::execute(conn, "SET ROLE connect_device_probe").await?;
+                    Ok(())
+                })
+            })
+            .connect_with(connect)
+            .await
+            .expect("broker pool");
+        assert!(
+            sqlx::query("SELECT device_id FROM public.devices")
+                .fetch_all(&broker)
+                .await
+                .is_err(),
+            "the fixture must deny the broker the table, or this test proves nothing"
+        );
+
+        for (byte, expected) in [(0x01, true), (0x02, false), (0x03, false)] {
+            assert_eq!(
+                device_revoked(&broker, &DeviceId::from_bytes([byte; 16]))
+                    .await
+                    .expect("reads"),
+                expected,
+                "device {byte:#04x}"
             );
         }
     }

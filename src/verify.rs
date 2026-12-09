@@ -13,6 +13,7 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest as _, Sha256};
 use warren_contract::auth::canonical_message;
+use warren_contract::dto::DeviceId;
 
 use crate::error::AuthError;
 use crate::nonces::NonceStore;
@@ -71,24 +72,36 @@ pub struct VerifiedRequest {
     pub identity: VerifiedIdentity,
     /// The scheme it was proven under.
     pub scheme: Scheme,
+    /// The device a session's login named, `None` under `/v1` and for a
+    /// login that named none.
+    session_device: Option<DeviceId>,
     nonce_hex: String,
     timestamp: u64,
 }
 
 impl VerifiedRequest {
     /// A request proven by a session tag, for `identity`, the session's
-    /// account.
+    /// account, and `device`, the device its login named.
     pub(crate) fn from_session(
         identity: VerifiedIdentity,
+        device: Option<DeviceId>,
         nonce_hex: String,
         timestamp: u64,
     ) -> Self {
         Self {
             identity,
             scheme: Scheme::Session,
+            session_device: device,
             nonce_hex,
             timestamp,
         }
+    }
+
+    /// The device the session's login named, which admission holds to the
+    /// registry's revocations.
+    #[must_use]
+    pub const fn session_device(&self) -> Option<&DeviceId> {
+        self.session_device.as_ref()
     }
 
     /// Spends the request's nonce and hands back the [`Admitted`] witness. A
@@ -220,6 +233,7 @@ pub fn verify_signed_request(
             pubkey_ss58,
         },
         scheme: Scheme::V1,
+        session_device: None,
         nonce_hex: headers.nonce_hex.clone(),
         timestamp: headers.timestamp,
     })
