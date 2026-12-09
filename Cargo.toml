@@ -22,7 +22,7 @@ unwrap_used = "deny"
 # Wire contract: SS58 codec + the frozen X-Warren canonical request format.
 # Pinned to the auth /v2 contract until it lands on main; back to
 # `branch = "main"` in the landing commit.
-warren-contract = { git = "https://github.com/WarrenBrowse/warren-contract.git", rev = "f18e08ffdf9eb6baeeda7da59f980a9b431da281" }
+warren-contract = { git = "https://github.com/WarrenBrowse/warren-contract.git", rev = "89c506866806cf2d1fcf55f320b9fdb1bcf75cc0" }
 ed25519-dalek = { version = "2", features = ["zeroize"] }
 hmac = "0.12"
 sha2 = "0.10"
@@ -52,7 +52,7 @@ flate2 = "1"
 
 [dev-dependencies]
 # Builds the stored key sets of the auth /v2 tests from the vectors' keys.
-warrenguard-suite = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7", features = ["signatures"] }
+warrenguard-suite = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "088662549074be9cecb39ee3f6270ffc8548f311", features = ["signatures"] }
 base64 = "0.22"
 hex = "0.4"
 hmac = "0.12"
