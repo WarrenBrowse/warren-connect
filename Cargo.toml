@@ -20,7 +20,9 @@ unwrap_used = "deny"
 
 [dependencies]
 # Wire contract: SS58 codec + the frozen X-Warren canonical request format.
-warren-contract = { git = "https://github.com/WarrenBrowse/warren-contract.git", branch = "main" }
+# Pinned to the auth /v2 contract until it lands on main; back to
+# `branch = "main"` in the landing commit.
+warren-contract = { git = "https://github.com/WarrenBrowse/warren-contract.git", rev = "ab8507297c9009491944f062fd13c451e06bac11" }
 ed25519-dalek = { version = "2", features = ["zeroize"] }
 hmac = "0.12"
 sha2 = "0.10"
@@ -50,7 +52,7 @@ flate2 = "1"
 
 [dev-dependencies]
 # Builds the stored key sets of the auth /v2 tests from the vectors' keys.
-warrenguard-suite = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "48728c776948184effb0ebbdad6aa9d48b280f16", features = ["signatures"] }
+warrenguard-suite = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7", features = ["signatures"] }
 base64 = "0.22"
 hex = "0.4"
 hmac = "0.12"
@@ -59,13 +61,6 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["test-util"] }
 tower = "0.5"
 urlencoding = "2"
-
-[patch."https://github.com/WarrenBrowse/warren-contract.git"]
-warren-contract = { path = "../warren-contract" }
-
-[patch."https://github.com/WarrenBrowse/warrenguard.git"]
-warrenguard-suite = { path = "../warrenguard/crates/warrenguard-suite" }
-warrenguard-wire = { path = "../warrenguard/crates/warrenguard-wire" }
 
 [profile.release]
 strip = true
