@@ -2742,7 +2742,7 @@ dependencies = [
 [[package]]
 name = "warren-contract"
 version = "0.0.1"
-source = "git+https://github.com/WarrenBrowse/warren-contract.git?rev=ab8507297c9009491944f062fd13c451e06bac11#ab8507297c9009491944f062fd13c451e06bac11"
+source = "git+https://github.com/WarrenBrowse/warren-contract.git?rev=f18e08ffdf9eb6baeeda7da59f980a9b431da281#f18e08ffdf9eb6baeeda7da59f980a9b431da281"
 dependencies = [
  "base64 0.22.1",
  "blake2",
