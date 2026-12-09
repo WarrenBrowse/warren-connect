@@ -2742,7 +2742,7 @@ dependencies = [
 [[package]]
 name = "warren-contract"
 version = "0.0.1"
-source = "git+https://github.com/WarrenBrowse/warren-contract.git?rev=89c506866806cf2d1fcf55f320b9fdb1bcf75cc0#89c506866806cf2d1fcf55f320b9fdb1bcf75cc0"
+source = "git+https://github.com/WarrenBrowse/warren-contract.git?rev=88e1e900da0c19b04725e5ed2190e8a75d565058#88e1e900da0c19b04725e5ed2190e8a75d565058"
 dependencies = [
  "base64 0.22.1",
  "blake2",
@@ -2761,7 +2761,7 @@ dependencies = [
 [[package]]
 name = "warrenguard-suite"
 version = "0.1.0"
-source = "git+https://github.com/WarrenBrowse/warrenguard.git?rev=088662549074be9cecb39ee3f6270ffc8548f311#088662549074be9cecb39ee3f6270ffc8548f311"
+source = "git+https://github.com/WarrenBrowse/warrenguard.git?rev=a36d88bca7ef5edb8644859bb6a933960f68586f#a36d88bca7ef5edb8644859bb6a933960f68586f"
 dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
@@ -2781,7 +2781,7 @@ dependencies = [
 [[package]]
 name = "warrenguard-wire"
 version = "0.1.0"
-source = "git+https://github.com/WarrenBrowse/warrenguard.git?rev=088662549074be9cecb39ee3f6270ffc8548f311#088662549074be9cecb39ee3f6270ffc8548f311"
+source = "git+https://github.com/WarrenBrowse/warrenguard.git?rev=a36d88bca7ef5edb8644859bb6a933960f68586f#a36d88bca7ef5edb8644859bb6a933960f68586f"
 dependencies = [
  "hex",
  "postcard",
