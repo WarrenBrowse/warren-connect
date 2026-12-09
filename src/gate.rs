@@ -74,6 +74,10 @@ pub struct Gates {
     pub never_paid: NegativeCache,
     /// Wallets found with no forum link.
     pub unlinked: NegativeCache,
+    /// Accounts found with no registered key set, whose `/v1` signature is
+    /// then accepted without a read. An account that registers keeps `/v1`
+    /// for at most this TTL after the read that found it unregistered.
+    pub unregistered: NegativeCache,
     /// Topic fetches that ended in a failed author check, per signer's
     /// keyed forum id. An author's own uploads are given back.
     pub author_misses: RateLimiter<String>,
@@ -87,6 +91,7 @@ impl Default for Gates {
             topic: GateLimiter::new("topic", TOPIC_PERMITS, MAX_QUEUED, MAX_WAIT),
             never_paid: NegativeCache::new(NEGATIVE_TTL_SECS, NEGATIVE_MAX_ENTRIES),
             unlinked: NegativeCache::new(NEGATIVE_TTL_SECS, NEGATIVE_MAX_ENTRIES),
+            unregistered: NegativeCache::new(NEGATIVE_TTL_SECS, NEGATIVE_MAX_ENTRIES),
             author_misses: RateLimiter::new(AUTHOR_MISSES_PER_HOUR, usize::MAX, 3_600),
         }
     }

@@ -13,6 +13,7 @@ use tower::ServiceExt as _;
 
 use warren_connect::admins::Allowlist;
 use warren_connect::attach::AttachStore;
+use warren_connect::auth_v2::{AuthV2, StoredKeySet};
 use warren_connect::forum_api::ForumApi;
 use warren_connect::intake::RateLimiter;
 use warren_connect::nonces::NonceStore;
@@ -65,6 +66,11 @@ struct Setup<'a> {
     /// Enable the in-app report, against a forum nobody listens on: the
     /// suite only drives it as far as its gate.
     report: bool,
+    /// Registered key sets of accounts, by address.
+    key_sets: Vec<(String, StoredKeySet)>,
+    /// The authentication `/v2` half; `None` is a random secret under the
+    /// per-account rule.
+    auth_v2: Option<AuthV2>,
 }
 
 impl Default for Setup<'_> {
@@ -80,6 +86,8 @@ impl Default for Setup<'_> {
             discourse_wired: false,
             unreachable_identity: false,
             report: false,
+            key_sets: Vec::new(),
+            auth_v2: None,
         }
     }
 }
@@ -100,6 +108,11 @@ fn build_state(setup: Setup<'_>) -> Arc<AppState> {
             },
         );
     }
+    memory
+        .key_sets
+        .lock()
+        .expect("mutex")
+        .extend(setup.key_sets);
     *memory.forum_staff.lock().expect("mutex") = setup.forum_staff.map(|staff| {
         staff
             .iter()
@@ -131,6 +144,7 @@ fn build_state(setup: Setup<'_>) -> Arc<AppState> {
         nonces: setup
             .nonce_cap
             .map_or_else(NonceStore::default, NonceStore::with_max_entries),
+        auth_v2: setup.auth_v2.unwrap_or_default(),
         attach: AttachStore::default(),
         gates: Default::default(),
         forum_api: setup.report.then(unreachable_forum),
@@ -3148,5 +3162,634 @@ async fn a_replayed_unlink_is_refused() {
     assert!(
         is_linked(&state, &key),
         "a replay must not delete a link made since"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Authentication /v2: the login at this broker, its session on the forum
+// routes, and the /v1 refusal of an account that registered a key set.
+// ---------------------------------------------------------------------------
+
+mod forum_vector_v3;
+
+use warren_connect::auth_v2::{LoginRefusal, PendingLogin, SessionHeaders, V1Policy};
+use warren_connect::error::AuthError;
+use warren_connect::verify::Scheme;
+use warren_contract::account_keys::{HolderKeys, KeyHolder};
+use warren_contract::auth_v2::{
+    AUDIENCE_API, AUDIENCE_FORUM, AuthV2Error, LoginFields, LoginRequest, SESSION_TTL_SECS,
+    SessionCredential, SessionGrant, grant_session, login_message, sign_login,
+};
+
+const V3_SECRET: [u8; 32] = [0x5e; 32];
+
+#[test]
+fn the_v3_login_verifies_here_and_the_same_accounts_api_login_does_not() {
+    let v = forum_vector_v3::load();
+    assert_eq!(v.login.method, "POST");
+    assert_eq!(v.login.path, "/v2/auth/login");
+    let request: LoginRequest = serde_json::from_str(&v.login.request_json).expect("a login");
+    assert_eq!(
+        login_message(
+            request.holder().expect("a kind"),
+            &request.subject,
+            request.device_id.as_ref(),
+            &request.audience,
+            request.timestamp,
+            &request.nonce_hex,
+            &request.client,
+        )
+        .expect("well formed"),
+        v.login.message_utf8
+    );
+    let stored = forum_vector_v3::stored_key_set(&v);
+
+    let login = PendingLogin::parse(v.login.request_json.as_bytes(), request.timestamp)
+        .expect("a login at this broker's audience parses");
+    assert_eq!(login.subject(), v.login.key_set.subject);
+    login
+        .verify(Some(&stored))
+        .expect("the forum login verifies against the registered key set");
+
+    let (api_body, verified_at, verdict) =
+        forum_vector_v3::api_login("an_account_logs_in_with_its_composite_key");
+    assert_eq!(
+        (verified_at.as_str(), verdict.as_str()),
+        (AUDIENCE_API, "valid")
+    );
+    let api: LoginRequest = serde_json::from_str(&api_body).expect("a login");
+    assert_eq!(api.subject, v.login.key_set.subject, "the same account");
+    assert_eq!(
+        PendingLogin::parse(api_body.as_bytes(), api.timestamp).map(|_| ()),
+        Err(LoginRefusal::Refused(AuthV2Error::WrongAudience)),
+        "a login valid at warren-api is refused here"
+    );
+}
+
+#[test]
+fn the_v3_login_is_refused_for_an_unregistered_or_a_closed_account() {
+    let v = forum_vector_v3::load();
+    let request: LoginRequest = serde_json::from_str(&v.login.request_json).expect("a login");
+    let login =
+        PendingLogin::parse(v.login.request_json.as_bytes(), request.timestamp).expect("parses");
+    assert_eq!(login.verify(None), Err(LoginRefusal::NotRegistered));
+    let mut closed = forum_vector_v3::stored_key_set(&v);
+    closed.closed = true;
+    assert_eq!(
+        login.verify(Some(&closed)),
+        Err(LoginRefusal::AccountClosed)
+    );
+    let mut other_kind = forum_vector_v3::stored_key_set(&v);
+    other_kind.kind = "node".into();
+    assert_eq!(
+        login.verify(Some(&other_kind)),
+        Err(LoginRefusal::NotRegistered),
+        "a node's key set under the address does not log an account in"
+    );
+    assert_eq!(
+        PendingLogin::parse(v.login.request_json.as_bytes(), request.timestamp + 61).map(|_| ()),
+        Err(LoginRefusal::Clock)
+    );
+}
+
+#[test]
+fn the_v3_session_is_granted_byte_for_byte_and_tags_every_forum_request() {
+    let v = forum_vector_v3::load();
+    let request: LoginRequest = serde_json::from_str(&v.login.request_json).expect("a login");
+    let login =
+        PendingLogin::parse(v.login.request_json.as_bytes(), request.timestamp).expect("parses");
+    let auth = AuthV2::with_secret(forum_vector_v3::server_secret(&v), V1Policy::PerAccount);
+
+    let grant = auth
+        .grant(&login, forum_vector_v3::session_id(&v), request.timestamp)
+        .expect("room");
+
+    assert_eq!(
+        serde_json::to_string(&grant).expect("serializes"),
+        v.session.grant_json
+    );
+    assert_eq!(grant.session_key_hex, v.session.session_key_hex);
+    for name in ["login_bound", "notifications"] {
+        let r = forum_vector_v3::request(&v, name);
+        let headers = SessionHeaders::parse(
+            &r.headers["X-Warren-Session"],
+            r.headers["X-Warren-Tag"].clone(),
+            r.headers["X-Warren-Timestamp"]
+                .parse()
+                .expect("a timestamp"),
+            r.headers["X-Warren-Nonce"].clone(),
+        )
+        .expect("headers");
+        assert_eq!(
+            (headers.timestamp, &headers.tag_hex),
+            (r.timestamp, &r.tag_hex)
+        );
+        assert_eq!(r.headers["X-Warren-Nonce"], r.nonce_hex);
+        let verified = auth
+            .verify_request(
+                &headers,
+                &r.method,
+                &r.path,
+                r.body_utf8.as_bytes(),
+                r.timestamp,
+            )
+            .unwrap_or_else(|err| panic!("{name}: the session tag verifies: {err}"));
+        assert_eq!(verified.scheme, Scheme::Session);
+        assert_eq!(
+            verified.identity.pubkey_ss58, v.login.key_set.subject,
+            "{name}: the session is the account's"
+        );
+        assert!(
+            auth.verify_request(&headers, &r.method, &r.path, b"{}x", r.timestamp)
+                .is_err(),
+            "{name}: a body swap breaks the tag"
+        );
+    }
+}
+
+#[test]
+fn a_v3_tag_from_another_audience_is_refused_and_not_as_an_expiry() {
+    let v = forum_vector_v3::load();
+    let foreign = &v.session_from_another_audience;
+    assert_eq!(foreign.refusal, "bad_tag");
+    let request: LoginRequest = serde_json::from_str(&v.login.request_json).expect("a login");
+    let login =
+        PendingLogin::parse(v.login.request_json.as_bytes(), request.timestamp).expect("parses");
+    let auth = AuthV2::with_secret(forum_vector_v3::server_secret(&v), V1Policy::PerAccount);
+    auth.grant(&login, forum_vector_v3::session_id(&v), request.timestamp)
+        .expect("room");
+    let r = forum_vector_v3::request(&v, &foreign.of_request);
+    let headers = SessionHeaders::parse(
+        &r.headers["X-Warren-Session"],
+        foreign.tag_hex.clone(),
+        r.timestamp,
+        r.nonce_hex.clone(),
+    )
+    .expect("headers");
+
+    let refused = auth
+        .verify_request(
+            &headers,
+            &r.method,
+            &r.path,
+            r.body_utf8.as_bytes(),
+            r.timestamp,
+        )
+        .map(|_| ());
+
+    assert_eq!(refused, Err(AuthError::Signature));
+}
+
+#[tokio::test]
+async fn the_v3_refusal_bodies_are_the_contracts() {
+    let v = forum_vector_v3::load();
+    for (name, error) in [
+        ("update_required", AuthError::UpdateRequired),
+        ("session_expired", AuthError::SessionExpired),
+    ] {
+        let expected = forum_vector_v3::response(&v, name);
+        let answer = observe(axum::response::IntoResponse::into_response(error)).await;
+        assert_eq!(answer.status, expected.status, "{name}");
+        assert_eq!(answer.content_type, expected.content_type, "{name}");
+        assert_eq!(answer.body_utf8, expected.body_utf8, "{name}");
+    }
+}
+
+/// The paid signer's account, registered: a login key derived from a test
+/// seed and the vector account's anchor key.
+fn registered_account() -> (HolderKeys, String, StoredKeySet) {
+    let v = forum_vector_v3::load();
+    let (_, ss58) = paid_signer();
+    let holder = HolderKeys::derive(
+        KeyHolder::Account,
+        &warrenguard_suite::signature::HolderSeed::from_bytes([0x22; 32]),
+    )
+    .expect("a login key");
+    let anchor = forum_vector_v3::anchor_keys(&v.login.key_set)
+        .into_iter()
+        .find(|k| k.purpose == warrenguard_suite::signature::KeyPurpose::SuccessionOnly)
+        .expect("an anchor")
+        .key;
+    let keys = holder.key_set(Some(&anchor)).expect("an account's shape");
+    let stored = forum_vector_v3::stored(&ss58, 1, keys, false);
+    (holder, ss58, stored)
+}
+
+fn login_body(holder: &HolderKeys, subject: &str, audience: &str, nonce: [u8; 16]) -> String {
+    let login = sign_login(
+        holder.login(),
+        &LoginFields {
+            kind: KeyHolder::Account,
+            subject,
+            device: None,
+            audience,
+            timestamp: unix_now(),
+            nonce,
+            client: "warren-app/1.2.0",
+        },
+        &[0x33; 32],
+    )
+    .expect("signs");
+    serde_json::to_string(&login).expect("serializes")
+}
+
+fn login_request(body: String) -> Request<Body> {
+    Request::post("/v2/auth/login")
+        .header("Content-Type", "application/json")
+        .body(Body::from(body))
+        .expect("request")
+}
+
+/// A request to `path` carrying `body` under `credential`.
+fn session_post(
+    credential: &SessionCredential,
+    path: &str,
+    body: &str,
+    nonce: [u8; 16],
+) -> Request<Body> {
+    let headers = credential.sign_request("POST", path, body.as_bytes(), unix_now(), nonce);
+    let mut request = Request::post(path).header("Content-Type", "application/json");
+    for (name, value) in headers.headers() {
+        request = request.header(name, value);
+    }
+    request.body(Body::from(body.to_owned())).expect("request")
+}
+
+fn registered_state(policy: V1Policy, stored: Option<StoredKeySet>) -> Arc<AppState> {
+    let (_, ss58) = paid_signer();
+    build_state(Setup {
+        paid_ss58: Some(&ss58),
+        key_sets: stored.map(|s| vec![(ss58.clone(), s)]).unwrap_or_default(),
+        auth_v2: Some(AuthV2::with_secret(V3_SECRET, policy)),
+        ..Setup::default()
+    })
+}
+
+async fn log_in(app: &axum::Router, body: String) -> SessionCredential {
+    let answer = send(app, login_request(body)).await;
+    assert_eq!(answer.status, 200, "{}", answer.body_utf8);
+    let grant: SessionGrant = serde_json::from_str(&answer.body_utf8).expect("a grant");
+    assert_eq!(grant.audience, AUDIENCE_FORUM);
+    assert!(grant.expires_at_unix_secs >= unix_now() + SESSION_TTL_SECS - 5);
+    SessionCredential::from_grant(&grant, AUDIENCE_FORUM).expect("a credential")
+}
+
+#[tokio::test]
+async fn a_registered_account_logs_in_and_its_session_approves_a_bound_forum_login() {
+    let (holder, ss58, stored) = registered_account();
+    let app = router(registered_state(V1Policy::PerAccount, Some(stored)));
+    let session = log_in(&app, login_body(&holder, &ss58, AUDIENCE_FORUM, [0xc1; 16])).await;
+    let browser = open_sso(&app, "n-v2-session", None).await;
+
+    let approval = send(
+        &app,
+        session_post(
+            &session,
+            "/v1/forum/login",
+            &bound_body(&browser.sid()),
+            [0xc2; 16],
+        ),
+    )
+    .await;
+
+    assert_eq!(approval.status, 200, "{}", approval.body_utf8);
+    let json: serde_json::Value = serde_json::from_str(&approval.body_utf8).expect("json");
+    assert_eq!(json["status"], "approved");
+    assert_eq!(
+        json["handle"],
+        paid_handle(),
+        "the session is the same forum account the wallet signature was"
+    );
+    let code = completion_code(&approval);
+    let confirm = send(
+        &app,
+        confirm_request(&browser.sid(), Some(&browser.cookie()), &code),
+    )
+    .await;
+    assert_eq!(confirm.status, 200, "{}", confirm.body_utf8);
+}
+
+#[tokio::test]
+async fn a_session_request_is_admitted_once() {
+    let (holder, ss58, stored) = registered_account();
+    let state = registered_state(V1Policy::PerAccount, Some(stored));
+    let app = router(state.clone());
+    let (key, _) = paid_signer();
+    mark_linked(&state, &key);
+    let session = log_in(&app, login_body(&holder, &ss58, AUDIENCE_FORUM, [0xc3; 16])).await;
+    let request = || session_post(&session, "/v1/forum/unlink", "{}", [0xc4; 16]);
+
+    let first = send(&app, request()).await;
+    mark_linked(&state, &key);
+    let replay = send(&app, request()).await;
+
+    assert_eq!(first.status, 200, "{}", first.body_utf8);
+    assert_eq!(first.body_utf8, r#"{"unlinked":true}"#);
+    assert_eq!(replay.status, 401, "{}", replay.body_utf8);
+}
+
+#[tokio::test]
+async fn a_session_past_its_expiry_or_unknown_is_answered_session_expired() {
+    let (_, ss58, stored) = registered_account();
+    let state = registered_state(V1Policy::PerAccount, Some(stored));
+    let app = router(state.clone());
+    let address = warren_contract::ss58::AccountAddress::decode(&ss58).expect("an address");
+    let now = unix_now();
+    let expired_at = now - 1;
+    state
+        .auth_v2
+        .sessions
+        .insert([0xe1; 16], &address, expired_at, now - 100)
+        .expect("room");
+    let expired = SessionCredential::from_grant(
+        &grant_session(&V3_SECRET, AUDIENCE_FORUM, &[0xe1; 16], expired_at),
+        AUDIENCE_FORUM,
+    )
+    .expect("a credential");
+    let unknown = SessionCredential::from_grant(
+        &grant_session(&V3_SECRET, AUDIENCE_FORUM, &[0xe2; 16], now + 600),
+        AUDIENCE_FORUM,
+    )
+    .expect("a credential");
+
+    for (name, credential) in [("expired", expired), ("unknown", unknown)] {
+        let answer = send(
+            &app,
+            session_post(&credential, "/v1/forum/unlink", "{}", [0xe3; 16]),
+        )
+        .await;
+        assert_eq!(answer.status, 401, "{name}");
+        assert_eq!(answer.body_utf8, r#"{"error":"session_expired"}"#, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_tagged_for_the_api_audience_is_refused_here() {
+    let (holder, ss58, stored) = registered_account();
+    let app = router(registered_state(V1Policy::PerAccount, Some(stored)));
+    let session = log_in(&app, login_body(&holder, &ss58, AUDIENCE_FORUM, [0xc5; 16])).await;
+    let ours = session.sign_request("POST", "/v1/forum/unlink", b"{}", unix_now(), [0xc6; 16]);
+    let id: [u8; 16] = hex::decode(&ours.session_id_hex)
+        .expect("hex")
+        .try_into()
+        .expect("16 bytes");
+    let api = SessionCredential::from_grant(
+        &grant_session(
+            &V3_SECRET,
+            AUDIENCE_API,
+            &id,
+            session.expires_at_unix_secs(),
+        ),
+        AUDIENCE_API,
+    )
+    .expect("a credential");
+
+    let answer = send(
+        &app,
+        session_post(&api, "/v1/forum/unlink", "{}", [0xc7; 16]),
+    )
+    .await;
+
+    assert_eq!(answer.status, 401);
+    assert_ne!(
+        answer.body_utf8, r#"{"error":"session_expired"}"#,
+        "a foreign tag is not an expiry the client could cure by logging in"
+    );
+}
+
+#[tokio::test]
+async fn a_registered_account_is_refused_v1_and_its_browser_is_told_to_update() {
+    let (_, _, stored) = registered_account();
+    let app = router(registered_state(V1Policy::PerAccount, Some(stored)));
+    let browser = open_sso(&app, "n-v1-registered", None).await;
+    let (key, _) = paid_signer();
+
+    let answer = send(&app, signed_bound_login(&key, &browser.sid(), [0xc8; 16])).await;
+
+    assert_eq!(answer.status, 401);
+    assert_eq!(answer.body_utf8, r#"{"error":"update_required"}"#);
+    let state = send(
+        &app,
+        status_request(&browser.sid(), browser.cookie.as_deref()),
+    )
+    .await;
+    assert_eq!(
+        state.body_utf8,
+        r#"{"reason":"app_update_required","status":"cancelled"}"#
+    );
+}
+
+#[tokio::test]
+async fn a_registered_account_is_refused_v1_on_every_signed_route() {
+    let (_, _, stored) = registered_account();
+    let state = registered_state(V1Policy::PerAccount, Some(stored));
+    let app = router(state.clone());
+    let (key, _) = paid_signer();
+    mark_linked(&state, &key);
+
+    let answer = send(
+        &app,
+        signed_post(&key, "/v1/forum/unlink", "{}", unix_now(), [0xc9; 16]),
+    )
+    .await;
+
+    assert_eq!(answer.status, 401);
+    assert_eq!(answer.body_utf8, r#"{"error":"update_required"}"#);
+    assert!(is_linked(&state, &key), "nothing was acted on");
+}
+
+#[tokio::test]
+async fn the_v1_policy_rolls_back_to_accept_all_and_forward_to_refuse_all() {
+    let (_, _, stored) = registered_account();
+    let (key, _) = paid_signer();
+    let accept = registered_state(V1Policy::AcceptAll, Some(stored));
+    let accept_app = router(accept.clone());
+    let browser = open_sso(&accept_app, "n-v1-accept-all", None).await;
+    let accepted = send(
+        &accept_app,
+        signed_bound_login(&key, &browser.sid(), [0xca; 16]),
+    )
+    .await;
+    assert_eq!(
+        accepted.status, 200,
+        "the rollback accepts /v1 from a registered account: {}",
+        accepted.body_utf8
+    );
+
+    let (_, _, mut moved) = registered_account();
+    moved.closed = true;
+    let moved_app = router(registered_state(V1Policy::AcceptAll, Some(moved)));
+    let browser = open_sso(&moved_app, "n-v1-moved", None).await;
+    let refused = send(
+        &moved_app,
+        signed_bound_login(&key, &browser.sid(), [0xcc; 16]),
+    )
+    .await;
+    assert_eq!(
+        (refused.status, refused.body_utf8.as_str()),
+        (401, r#"{"error":"account_closed"}"#),
+        "a moved account is refused even under the rollback"
+    );
+
+    let refuse = registered_state(V1Policy::RefuseAll, None);
+    let refuse_app = router(refuse.clone());
+    mark_linked(&refuse, &key);
+    let refused = send(
+        &refuse_app,
+        signed_post(&key, "/v1/forum/unlink", "{}", unix_now(), [0xcb; 16]),
+    )
+    .await;
+    assert_eq!(refused.status, 401);
+    assert_eq!(
+        refused.body_utf8, r#"{"error":"update_required"}"#,
+        "refuse_all refuses /v1 from an account that never registered"
+    );
+}
+
+#[tokio::test]
+async fn a_login_is_refused_unregistered_closed_replayed_or_for_another_audience() {
+    let (holder, ss58, stored) = registered_account();
+    let unregistered = router(registered_state(V1Policy::PerAccount, None));
+    let answer = send(
+        &unregistered,
+        login_request(login_body(&holder, &ss58, AUDIENCE_FORUM, [0xd1; 16])),
+    )
+    .await;
+    assert_eq!(
+        (answer.status, answer.body_utf8.as_str()),
+        (401, r#"{"error":"not_registered"}"#)
+    );
+
+    let mut closed = stored.clone();
+    closed.closed = true;
+    let closed_app = router(registered_state(V1Policy::PerAccount, Some(closed)));
+    let answer = send(
+        &closed_app,
+        login_request(login_body(&holder, &ss58, AUDIENCE_FORUM, [0xd2; 16])),
+    )
+    .await;
+    assert_eq!(
+        (answer.status, answer.body_utf8.as_str()),
+        (401, r#"{"error":"account_closed"}"#)
+    );
+    let stranger = HolderKeys::derive(
+        KeyHolder::Account,
+        &warrenguard_suite::signature::HolderSeed::from_bytes([0x25; 32]),
+    )
+    .expect("a key");
+    let probe = send(
+        &closed_app,
+        login_request(login_body(&stranger, &ss58, AUDIENCE_FORUM, [0xd6; 16])),
+    )
+    .await;
+    assert_eq!(probe.status, 401);
+    assert_ne!(
+        probe.body_utf8, r#"{"error":"account_closed"}"#,
+        "only the account's own key learns that it moved"
+    );
+
+    let app = router(registered_state(V1Policy::PerAccount, Some(stored)));
+    let body = login_body(&holder, &ss58, AUDIENCE_FORUM, [0xd3; 16]);
+    let first = send(&app, login_request(body.clone())).await;
+    let replay = send(&app, login_request(body)).await;
+    assert_eq!(first.status, 200, "{}", first.body_utf8);
+    assert_eq!(replay.status, 401, "a login nonce is spent once");
+
+    let api = send(
+        &app,
+        login_request(login_body(&holder, &ss58, AUDIENCE_API, [0xd4; 16])),
+    )
+    .await;
+    assert_eq!(api.status, 401, "a login for warren-api is refused here");
+
+    let forged = send(
+        &app,
+        login_request(login_body(
+            &HolderKeys::derive(
+                KeyHolder::Account,
+                &warrenguard_suite::signature::HolderSeed::from_bytes([0x23; 32]),
+            )
+            .expect("another key"),
+            &ss58,
+            AUDIENCE_FORUM,
+            [0xd5; 16],
+        )),
+    )
+    .await;
+    assert_eq!(
+        forged.status, 401,
+        "a login signed by a key the account did not register is refused"
+    );
+}
+
+#[tokio::test]
+async fn logins_naming_one_account_read_its_key_set_once_per_window() {
+    let (holder, ss58, stored) = registered_account();
+    let state = registered_state(V1Policy::PerAccount, Some(stored));
+    let app = router(state.clone());
+    let before = memory(&state).warren_db.queries();
+
+    for nonce in [[0xf1; 16], [0xf2; 16], [0xf3; 16]] {
+        log_in(&app, login_body(&holder, &ss58, AUDIENCE_FORUM, nonce)).await;
+    }
+
+    assert_eq!(memory(&state).warren_db.queries() - before, 1);
+}
+
+#[tokio::test]
+async fn junk_logins_naming_an_account_never_lock_it_out() {
+    let (holder, ss58, stored) = registered_account();
+    let app = router(registered_state(V1Policy::PerAccount, Some(stored)));
+    let stranger = HolderKeys::derive(
+        KeyHolder::Account,
+        &warrenguard_suite::signature::HolderSeed::from_bytes([0x24; 32]),
+    )
+    .expect("a key");
+    for i in 0..40u8 {
+        let junk = send(
+            &app,
+            login_request(login_body(&stranger, &ss58, AUDIENCE_FORUM, [i; 16])),
+        )
+        .await;
+        assert_eq!(junk.status, 401, "junk login {i}");
+    }
+
+    log_in(&app, login_body(&holder, &ss58, AUDIENCE_FORUM, [0xf4; 16])).await;
+}
+
+#[tokio::test]
+async fn a_stored_key_set_this_build_cannot_decode_is_a_server_failure() {
+    let (holder, ss58, mut stored) = registered_account();
+    stored.statement = vec![0xff; 8];
+    let app = router(registered_state(V1Policy::PerAccount, Some(stored)));
+
+    let answer = send(
+        &app,
+        login_request(login_body(&holder, &ss58, AUDIENCE_FORUM, [0xf5; 16])),
+    )
+    .await;
+
+    assert_eq!(answer.status, 502, "{}", answer.body_utf8);
+}
+
+#[tokio::test]
+async fn a_wallet_signature_is_admitted_while_the_key_sets_cannot_be_read() {
+    let (_, _, stored) = registered_account();
+    let state = registered_state(V1Policy::PerAccount, Some(stored));
+    let app = router(state.clone());
+    let (key, _) = paid_signer();
+    mark_linked(&state, &key);
+    memory(&state).warren_db.set_down(true);
+
+    let answer = send(
+        &app,
+        signed_post(&key, "/v1/forum/unlink", "{}", unix_now(), [0xf6; 16]),
+    )
+    .await;
+
+    assert_eq!(
+        (answer.status, answer.body_utf8.as_str()),
+        (200, r#"{"unlinked":true}"#),
+        "a route that reads only the forum database does not fall with the Warren one"
     );
 }

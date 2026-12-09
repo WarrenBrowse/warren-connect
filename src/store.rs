@@ -475,6 +475,38 @@ pub async fn subscription_status(
     })
 }
 
+/// Reads the key set an account registered, on the Warren API database. No
+/// row means the account never registered one and still authenticates under
+/// `/v1`.
+///
+/// Through the SECURITY DEFINER point lookup `public.forum_key_set`
+/// (warren-stack `scripts/ops/harden-db-roles.sql`), for the reason
+/// [`subscription_status`] gives: the broker names the account it already
+/// holds and lists nothing. The function answers the address's one row,
+/// whatever its holder kind; the forum serves accounts only.
+///
+/// # Errors
+/// Propagates sqlx errors.
+pub async fn key_set(
+    warren_pool: &PgPool,
+    subject: &str,
+) -> Result<Option<crate::auth_v2::StoredKeySet>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT kind, generation, statement, hybrid_only, closed \
+         FROM public.forum_key_set($1) WHERE kind = 'account'",
+    )
+    .bind(subject)
+    .fetch_all(warren_pool)
+    .await?;
+    Ok(rows.first().map(|r| crate::auth_v2::StoredKeySet {
+        kind: r.get::<String, _>("kind"),
+        generation: r.get::<i64, _>("generation"),
+        statement: r.get::<Vec<u8>, _>("statement"),
+        hybrid_only: r.get::<bool, _>("hybrid_only"),
+        closed: r.get::<bool, _>("closed"),
+    }))
+}
+
 /// Support lookup: has this handle (public username) ever logged in? The
 /// reverse handle -> pubkey is intentionally gone (no cleartext wallet is
 /// stored); support can only confirm the handle exists.
@@ -596,6 +628,8 @@ pub struct MemoryIdentity {
     /// Forum staff by username. `None` stands for a Discourse database that
     /// is not wired, which is also the default.
     pub forum_staff: std::sync::Mutex<Option<std::collections::HashMap<String, bool>>>,
+    /// Registered key sets of accounts, by address.
+    pub key_sets: std::sync::Mutex<std::collections::HashMap<String, crate::auth_v2::StoredKeySet>>,
     /// The Warren API database the subscription standing is read from.
     pub warren_db: MemoryDatabase,
     /// The `forum_auth` database the links are read from and written to.
@@ -608,6 +642,7 @@ impl Default for MemoryIdentity {
             subscriptions: std::sync::Mutex::default(),
             links: std::sync::Mutex::default(),
             forum_staff: std::sync::Mutex::default(),
+            key_sets: std::sync::Mutex::default(),
             warren_db: MemoryDatabase::new(WARREN_POOL_CONNECTIONS as usize),
             forum_db: MemoryDatabase::new(FORUM_POOL_CONNECTIONS as usize),
         }
@@ -704,6 +739,30 @@ impl IdentityStore {
                             .get(pubkey_ss58)
                             .copied()
                             .unwrap_or_default()
+                    })
+                    .await
+            }
+        }
+    }
+
+    /// The key set an account registered, if any.
+    ///
+    /// # Errors
+    /// Propagates sqlx errors from the Postgres form.
+    pub async fn key_set(
+        &self,
+        subject: &str,
+    ) -> Result<Option<crate::auth_v2::StoredKeySet>, sqlx::Error> {
+        match self {
+            IdentityStore::Postgres { warren, .. } => key_set(warren, subject).await,
+            IdentityStore::Memory(m) => {
+                m.warren_db
+                    .query(|| {
+                        m.key_sets
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(subject)
+                            .cloned()
                     })
                     .await
             }
@@ -1633,5 +1692,89 @@ laisse passer ?', NULL),
                 .await
                 .expect("unknown");
         assert_eq!(unknown, SubscriptionStatus::default());
+    }
+
+    /// The key set of authentication `/v2` reads through the point lookup the
+    /// broker's role can run, with no SELECT on `account_key_sets`. The
+    /// fixture is the table as warren-api's migration 20261214_000001 creates
+    /// it and the function as warren-stack's `harden-db-roles.sql` installs
+    /// it.
+    #[sqlx::test]
+    async fn key_set_reads_an_accounts_row_through_the_point_lookup_only(
+        pool_opts: sqlx::postgres::PgPoolOptions,
+        connect: sqlx::postgres::PgConnectOptions,
+    ) {
+        let owner = pool_opts
+            .clone()
+            .connect_with(connect.clone())
+            .await
+            .expect("owner pool");
+        for stmt in [
+            "CREATE TABLE public.account_key_sets ( \
+                 subject TEXT PRIMARY KEY, kind TEXT NOT NULL, generation BIGINT NOT NULL, \
+                 statement BYTEA NOT NULL, hybrid_only BOOLEAN NOT NULL DEFAULT true, \
+                 registered_on DATE NOT NULL, closed_on DATE)",
+            "INSERT INTO public.account_key_sets VALUES \
+                 ('wbOpen', 'account', 2, '\\x0102', true, current_date, NULL), \
+                 ('wbRolledBack', 'account', 1, '\\x0304', false, current_date, NULL), \
+                 ('wbMoved', 'account', 1, '\\x0506', true, current_date, current_date), \
+                 ('wbNode', 'node', 1, '\\x0708', true, current_date, NULL)",
+            "CREATE OR REPLACE FUNCTION public.forum_key_set(p text) \
+             RETURNS TABLE(kind text, generation bigint, statement bytea, \
+                           hybrid_only boolean, closed boolean) \
+             LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $body$ \
+                 SELECT k.kind, k.generation, k.statement, k.hybrid_only, \
+                        k.closed_on IS NOT NULL \
+                 FROM public.account_key_sets k WHERE k.subject = p $body$",
+            "REVOKE ALL ON FUNCTION public.forum_key_set(text) FROM PUBLIC",
+            "DO $$ BEGIN \
+                 IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'connect_key_set_probe') THEN \
+                     CREATE ROLE connect_key_set_probe NOLOGIN; \
+                 END IF; \
+             END $$",
+            "GRANT EXECUTE ON FUNCTION public.forum_key_set(text) TO connect_key_set_probe",
+        ] {
+            sqlx::query(stmt).execute(&owner).await.expect(stmt);
+        }
+        let broker = pool_opts
+            .after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    sqlx::Executor::execute(conn, "SET ROLE connect_key_set_probe").await?;
+                    Ok(())
+                })
+            })
+            .connect_with(connect)
+            .await
+            .expect("broker pool");
+        assert!(
+            sqlx::query("SELECT subject FROM public.account_key_sets")
+                .fetch_all(&broker)
+                .await
+                .is_err(),
+            "the fixture must deny the broker the table, or this test proves nothing"
+        );
+        let row = |kind: &str, generation: i64, statement: &[u8], hybrid_only, closed| {
+            Some(crate::auth_v2::StoredKeySet {
+                kind: kind.to_owned(),
+                generation,
+                statement: statement.to_vec(),
+                hybrid_only,
+                closed,
+            })
+        };
+
+        for (subject, expected) in [
+            ("wbOpen", row("account", 2, &[1, 2], true, false)),
+            ("wbRolledBack", row("account", 1, &[3, 4], false, false)),
+            ("wbMoved", row("account", 1, &[5, 6], true, true)),
+            ("wbNode", None),
+            ("wbUnknown", None),
+        ] {
+            assert_eq!(
+                key_set(&broker, subject).await.expect("reads"),
+                expected,
+                "{subject}"
+            );
+        }
     }
 }

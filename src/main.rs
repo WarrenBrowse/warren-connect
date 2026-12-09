@@ -263,6 +263,12 @@ async fn main() -> anyhow::Result<()> {
     )
     .context("WARREN_CONNECT_LEGACY_APPROVAL")?;
     tracing::info!(?legacy_approval, "legacy forum login approvals");
+    // Whether the `/v1` wallet signature is still accepted. Unset is the
+    // per-account rule; `accept_all` is the rollback.
+    let v1_policy =
+        warren_connect::auth_v2::V1Policy::parse(std::env::var("WARREN_AUTH_V1").ok().as_deref())
+            .context("WARREN_AUTH_V1")?;
+    tracing::info!(?v1_policy, "wallet signature (auth /v1) policy");
     let state = Arc::new(AppState {
         connect_secret,
         handle_secret,
@@ -278,6 +284,9 @@ async fn main() -> anyhow::Result<()> {
         sessions: SessionStore::default(),
         legacy_approval,
         nonces: NonceStore::default(),
+        // The session secret is drawn here and lives in this process only,
+        // like the sessions it keys.
+        auth_v2: warren_connect::auth_v2::AuthV2::with_policy(v1_policy),
         gates: warren_connect::gate::Gates::default(),
         attach: AttachStore::default(),
         forum_api,

@@ -55,15 +55,42 @@ pub struct VerifiedIdentity {
     pub pubkey_ss58: String,
 }
 
+/// How a request proved its identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scheme {
+    /// The `/v1` wallet signature, which an account that registered a key
+    /// set may no longer use.
+    V1,
+    /// An authentication `/v2` session tag.
+    Session,
+}
+
 /// A request whose signature is proven and whose nonce is not spent yet.
 pub struct VerifiedRequest {
     /// The wallet that signed it.
     pub identity: VerifiedIdentity,
+    /// The scheme it was proven under.
+    pub scheme: Scheme,
     nonce_hex: String,
     timestamp: u64,
 }
 
 impl VerifiedRequest {
+    /// A request proven by a session tag, for `identity`, the session's
+    /// account.
+    pub(crate) fn from_session(
+        identity: VerifiedIdentity,
+        nonce_hex: String,
+        timestamp: u64,
+    ) -> Self {
+        Self {
+            identity,
+            scheme: Scheme::Session,
+            nonce_hex,
+            timestamp,
+        }
+    }
+
     /// Spends the request's nonce and hands back the [`Admitted`] witness. A
     /// route calls it once it has decided to act on the request, past its own
     /// gate (paywall, forum link, topic author) and before its first side
@@ -192,6 +219,7 @@ pub fn verify_signed_request(
             pubkey,
             pubkey_ss58,
         },
+        scheme: Scheme::V1,
         nonce_hex: headers.nonce_hex.clone(),
         timestamp: headers.timestamp,
     })

@@ -146,6 +146,7 @@ fn test_state(intake: Option<IntakeState>) -> Arc<AppState> {
         sessions: SessionStore::default(),
         legacy_approval: Default::default(),
         nonces: NonceStore::default(),
+        auth_v2: Default::default(),
         attach: AttachStore::default(),
         gates: Default::default(),
         forum_api: None,

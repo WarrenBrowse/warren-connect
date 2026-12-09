@@ -28,6 +28,7 @@ pub const FORUM_LINK_RETENTION_DAYS: i64 = 730;
 
 pub mod admins;
 pub mod attach;
+pub mod auth_v2;
 pub mod digest;
 pub mod discourse;
 pub mod error;

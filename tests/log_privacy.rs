@@ -341,6 +341,13 @@ const CAPABILITY_IDENTIFIERS: &[&str] = &[
     "browser",
     "completion",
     "handoff",
+    // Authentication /v2: the grant carries the session key, and the tag
+    // and the session id are the request authenticator.
+    "grant",
+    "session_key_hex",
+    "tag_hex",
+    "session_id",
+    "session_id_hex",
 ];
 
 /// The identifiers of a call site, string literals skipped, so the message
@@ -405,6 +412,8 @@ fn the_capability_scan_rejects_each_carrier_and_keeps_a_message_that_names_one()
         r#"tracing::warn!(value = cookie.as_str(), "bad cookie");"#,
         r#"tracing::info!(url = %handoff_url(&host, &primary_sid, &code), "handoff");"#,
         r#"tracing::info!(login = %login.sid, "approved");"#,
+        r#"tracing::debug!(?grant, "auth login granted");"#,
+        r#"tracing::debug!(tag = %headers.tag_hex, "bad tag");"#,
     ] {
         assert_eq!(capabilities_in(leak).len(), 1, "must reject: {leak}");
     }

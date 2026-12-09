@@ -49,6 +49,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 flate2 = "1"
 
 [dev-dependencies]
+# Builds the stored key sets of the auth /v2 tests from the vectors' keys.
+warrenguard-suite = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "48728c776948184effb0ebbdad6aa9d48b280f16", features = ["signatures"] }
 base64 = "0.22"
 hex = "0.4"
 hmac = "0.12"
@@ -57,6 +59,13 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["test-util"] }
 tower = "0.5"
 urlencoding = "2"
+
+[patch."https://github.com/WarrenBrowse/warren-contract.git"]
+warren-contract = { path = "../warren-contract" }
+
+[patch."https://github.com/WarrenBrowse/warrenguard.git"]
+warrenguard-suite = { path = "../warrenguard/crates/warrenguard-suite" }
+warrenguard-wire = { path = "../warrenguard/crates/warrenguard-wire" }
 
 [profile.release]
 strip = true

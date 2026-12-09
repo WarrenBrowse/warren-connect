@@ -276,6 +276,7 @@ fn build_state(
         sessions: SessionStore::default(),
         legacy_approval: Default::default(),
         nonces,
+        auth_v2: Default::default(),
         attach: AttachStore::default(),
         gates: Default::default(),
         forum_api,

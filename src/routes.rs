@@ -12,9 +12,12 @@ use serde::Deserialize;
 use sqlx::PgPool;
 use subtle::ConstantTimeEq as _;
 
+use warren_contract::account_keys::KeyHolder;
 use warren_contract::auth::{HEADER_NONCE, HEADER_PUBKEY, HEADER_SIGNATURE, HEADER_TIMESTAMP};
+use warren_contract::auth_v2::{HEADER_SESSION, HEADER_TAG};
 
 use crate::attach::{self, AttachKind, AttachStatus, AttachStore};
+use crate::auth_v2::{AuthV2, LoginRefusal, PendingLogin, SessionHeaders, V1Policy};
 use crate::discourse::{self, SsoUser};
 use crate::error::AuthError;
 use crate::forum_api::{self, ForumApi};
@@ -27,7 +30,7 @@ use crate::sessions::{
 };
 use crate::store::StaffLookupError;
 use crate::ticket::TicketKey;
-use crate::verify::{Admitted, SignedHeaders, VerifiedRequest, verify_signed_request};
+use crate::verify::{Admitted, Scheme, SignedHeaders, VerifiedRequest, verify_signed_request};
 use crate::{handle, pages, store};
 
 /// Shared application state.
@@ -70,6 +73,9 @@ pub struct AppState {
     pub legacy_approval: LegacyApproval,
     /// Anti-replay registry.
     pub nonces: NonceStore,
+    /// Authentication `/v2`: the session secret, the granted sessions and
+    /// whether `/v1` is still accepted.
+    pub auth_v2: AuthV2,
     /// Bounds on the reads the signed routes make before they decide.
     pub gates: crate::gate::Gates,
     /// Pending attach-logs sessions.
@@ -421,6 +427,12 @@ pub fn router(state: Arc<AppState>) -> axum::Router {
             // rather than inherited (repo rule: every route with a body).
             post(forum_login).layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
+        .route(
+            "/v2/auth/login",
+            // The body is a login whose composite signature set runs to a few
+            // kilobytes of hex: well under 16 KiB, stated per the repo rule.
+            post(auth_login).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/v1/session/{sid}/status", get(session_status))
         .route("/v1/session/{sid}/cancel", post(session_cancel))
         .route(
@@ -734,9 +746,8 @@ async fn forum_login(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, AuthError> {
-    let signed = extract_signed_headers(&headers)?;
     let now = now_unix();
-    let request = match verify_signed_request(&signed, "POST", "/v1/forum/login", &body, now) {
+    let request = match authenticate(&state, &headers, "POST", "/v1/forum/login", &body, now) {
         Ok(request) => request,
         Err(err) => {
             if matches!(err, AuthError::Clock) {
@@ -756,7 +767,7 @@ async fn forum_login(
                 // what turns a 100%-failure day into a one-grep diagnosis
                 // (2026-08-18 left no application-side trace at all).
                 tracing::info!(
-                    drift_secs = now.abs_diff(signed.timestamp),
+                    drift_secs = header_drift(&headers, now),
                     "forum login refused: client clock outside window"
                 );
             } else {
@@ -822,6 +833,17 @@ async fn forum_login(
         Err(AdmitError::Nonce) => {
             tracing::info!("forum login refused: nonce not admitted");
             return Err(AuthError::Nonce);
+        }
+        Err(AdmitError::V1Refused(refusal)) => {
+            // The approval page stops polling and tells the user to update
+            // the app: for a registered account the updated app's session is
+            // the only way this login completes, and a moved account signs in
+            // under its new address from an updated app.
+            state
+                .sessions
+                .cancel(primary_sid, CancelReason::AppUpdateRequired, now);
+            tracing::info!(refusal = %refusal, "forum login refused: wallet signature");
+            return Err(refusal);
         }
         Err(AdmitError::SessionEnded) => return Err(AuthError::Session),
         // Retryable, and the session keeps waiting for its approval: the
@@ -889,6 +911,10 @@ enum AdmitError {
     /// Past the paywall, the nonce was not admitted: a replay, or the replay
     /// store refused it.
     Nonce,
+    /// Past the paywall, a `/v1` signature from an account that may no
+    /// longer use one: [`AuthError::UpdateRequired`] or
+    /// [`AuthError::AccountClosed`].
+    V1Refused(AuthError),
     /// A database the admission reads or writes failed, or its gate is
     /// saturated. It says nothing about the wallet, so it ends no session and
     /// a retry can succeed.
@@ -1059,9 +1085,19 @@ async fn admit_forum_identity(
         tracing::info!("forum admission refused: never paid");
         return Err(AdmitError::NeverPaid);
     }
-    let admission = request
-        .admit(&state.nonces, now_unix())
-        .map_err(|_| AdmitError::Nonce)?;
+    let gate = match door {
+        Door::Login { .. } => &state.gates.login,
+        Door::Report => &state.gates.open,
+    };
+    let admission = admit_signed(state, request, gate)
+        .await
+        .map_err(|err| match err {
+            refusal @ (AuthError::UpdateRequired | AuthError::AccountClosed) => {
+                AdmitError::V1Refused(refusal)
+            }
+            AuthError::Forum => AdmitError::Unavailable,
+            _ => AdmitError::Nonce,
+        })?;
 
     let forum = handle::derive(&state.handle_secret, &identity.pubkey);
     state
@@ -1169,9 +1205,15 @@ async fn forum_notifications(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, AuthError> {
-    let signed = extract_signed_headers(&headers)?;
     let now = now_unix();
-    let request = verify_signed_request(&signed, "POST", "/v1/forum/notifications", &body, now)?;
+    let request = authenticate(
+        &state,
+        &headers,
+        "POST",
+        "/v1/forum/notifications",
+        &body,
+        now,
+    )?;
     let identity = &request.identity;
     let discourse_pool = state
         .discourse_pool
@@ -1182,7 +1224,7 @@ async fn forum_notifications(
     if !forum_link(&state, identity, &forum).await? {
         return Ok(Json(serde_json::json!({ "notifications": [] })).into_response());
     }
-    let admission = request.admit(&state.nonces, now_unix())?;
+    let admission = admit_signed(&state, &request, &state.gates.open).await?;
 
     let rows = store::notifications_for_username(
         discourse_pool,
@@ -1243,10 +1285,15 @@ async fn forum_notifications_seen(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, AuthError> {
-    let signed = extract_signed_headers(&headers)?;
     let now = now_unix();
-    let request =
-        verify_signed_request(&signed, "POST", "/v1/forum/notifications/seen", &body, now)?;
+    let request = authenticate(
+        &state,
+        &headers,
+        "POST",
+        "/v1/forum/notifications/seen",
+        &body,
+        now,
+    )?;
     let identity = &request.identity;
     let seen_pool = state.seen_pool.as_ref().ok_or(AuthError::FeatureDisabled)?;
 
@@ -1256,7 +1303,7 @@ async fn forum_notifications_seen(
         // Discourse is not touched at all.
         return Ok(Json(serde_json::json!({ "seen": false })).into_response());
     }
-    let admission = request.admit(&state.nonces, now_unix())?;
+    let admission = admit_signed(&state, &request, &state.gates.open).await?;
 
     store::mark_seen_for_username(seen_pool, &admission, &forum.username)
         .await
@@ -1282,16 +1329,15 @@ async fn forum_unlink(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, AuthError> {
-    let signed = extract_signed_headers(&headers)?;
     let now = now_unix();
-    let request = verify_signed_request(&signed, "POST", "/v1/forum/unlink", &body, now)?;
+    let request = authenticate(&state, &headers, "POST", "/v1/forum/unlink", &body, now)?;
     let identity = &request.identity;
 
     let forum = handle::derive(&state.handle_secret, &identity.pubkey);
     if !forum_link(&state, identity, &forum).await? {
         return Ok(Json(serde_json::json!({ "unlinked": false })).into_response());
     }
-    let admission = request.admit(&state.nonces, now_unix())?;
+    let admission = admit_signed(&state, &request, &state.gates.open).await?;
 
     let removed = state
         .identity
@@ -1719,9 +1765,15 @@ async fn forum_attach_logs(
     body: axum::body::Bytes,
 ) -> Result<Response, AuthError> {
     let api = forum_api_enabled(&state)?;
-    let signed = extract_signed_headers(&headers)?;
     let now = now_unix();
-    let request = verify_signed_request(&signed, "POST", "/v1/forum/attach-logs", &body, now)?;
+    let request = authenticate(
+        &state,
+        &headers,
+        "POST",
+        "/v1/forum/attach-logs",
+        &body,
+        now,
+    )?;
     let identity = &request.identity;
 
     // Every refusal below reaches the reporter as a generic failure, so each
@@ -1746,9 +1798,11 @@ async fn forum_attach_logs(
     // session (with the signer's handle for the author check at bind time).
     if kind == AttachKind::PreTopic {
         admit_linked_signer(&state, identity, &forum).await?;
-        let admission = request.admit(&state.nonces, now_unix()).inspect_err(|_| {
-            tracing::info!("attach-logs refused: nonce not admitted");
-        })?;
+        let admission = admit_signed(&state, &request, &state.gates.open)
+            .await
+            .inspect_err(|err| {
+                tracing::info!(error = %err, "attach-logs refused: not admitted");
+            })?;
         let (log_text, meta) = decode_report(&req.log_gz_b64, None)?;
         state
             .attach
@@ -1780,12 +1834,15 @@ async fn forum_attach_logs(
             })
     })
     .await?;
-    let admission = request.admit(&state.nonces, now_unix()).inspect_err(|_| {
-        tracing::info!(
-            topic_id = req.topic_id,
-            "attach-logs refused: nonce not admitted"
-        );
-    })?;
+    let admission = admit_signed(&state, &request, &state.gates.open)
+        .await
+        .inspect_err(|err| {
+            tracing::info!(
+                topic_id = req.topic_id,
+                error = %err,
+                "attach-logs refused: not admitted"
+            );
+        })?;
 
     let (log_text, meta) = decode_report(&req.log_gz_b64, Some(req.topic_id))?;
 
@@ -2109,13 +2166,12 @@ async fn forum_report(
 ) -> Result<Response, AuthError> {
     let report_state = state.report.as_ref().ok_or(AuthError::FeatureDisabled)?;
     let api = forum_api_enabled(&state)?;
-    let signed = extract_signed_headers(&headers)?;
     let now = now_unix();
-    let request = verify_signed_request(&signed, "POST", "/v1/forum/report", &body, now)
+    let request = authenticate(&state, &headers, "POST", "/v1/forum/report", &body, now)
         .inspect_err(|err| {
             if matches!(err, AuthError::Clock) {
                 tracing::info!(
-                    drift_secs = now.abs_diff(signed.timestamp),
+                    drift_secs = header_drift(&headers, now),
                     "report refused: client clock outside window"
                 );
             } else {
@@ -2136,6 +2192,10 @@ async fn forum_report(
             AdmitError::Nonce => {
                 tracing::info!("report refused: nonce not admitted");
                 AuthError::Nonce
+            }
+            AdmitError::V1Refused(refusal) => {
+                tracing::info!(refusal = %refusal, "report refused: wallet signature");
+                refusal
             }
             AdmitError::Unavailable | AdmitError::SessionEnded => AuthError::Forum,
         })?;
@@ -2369,19 +2429,25 @@ async fn forum_report_logs(
 ) -> Result<Response, AuthError> {
     let report_state = state.report.as_ref().ok_or(AuthError::FeatureDisabled)?;
     let api = forum_api_enabled(&state)?;
-    let signed = extract_signed_headers(&headers)?;
     let now = now_unix();
-    let request = verify_signed_request(&signed, "POST", "/v1/forum/report/logs", &body, now)
-        .inspect_err(|err| {
-            if matches!(err, AuthError::Clock) {
-                tracing::info!(
-                    drift_secs = now.abs_diff(signed.timestamp),
-                    "report logs refused: client clock outside window"
-                );
-            } else {
-                tracing::debug!(error = %err, "report logs auth refused");
-            }
-        })?;
+    let request = authenticate(
+        &state,
+        &headers,
+        "POST",
+        "/v1/forum/report/logs",
+        &body,
+        now,
+    )
+    .inspect_err(|err| {
+        if matches!(err, AuthError::Clock) {
+            tracing::info!(
+                drift_secs = header_drift(&headers, now),
+                "report logs refused: client clock outside window"
+            );
+        } else {
+            tracing::debug!(error = %err, "report logs auth refused");
+        }
+    })?;
     let identity = &request.identity;
     let req: ReportLogsBody = serde_json::from_slice(&body).map_err(|_| {
         tracing::info!("report logs refused: body is not valid JSON");
@@ -2398,12 +2464,15 @@ async fn forum_report_logs(
     // Before the nonce: a wallet that costs nothing to mint never reaches the
     // nonce store.
     admit_linked_signer(&state, identity, &forum).await?;
-    let _admission = request.admit(&state.nonces, now_unix()).inspect_err(|_| {
-        tracing::info!(
-            topic_id = req.topic_id,
-            "report logs refused: nonce not admitted"
-        );
-    })?;
+    let _admission = admit_signed(&state, &request, &state.gates.open)
+        .await
+        .inspect_err(|err| {
+            tracing::info!(
+                topic_id = req.topic_id,
+                error = %err,
+                "report logs refused: not admitted"
+            );
+        })?;
     let signer = forum.external_id.as_str();
     // Charged once the gate lets the fetch go, so a saturated gate spends
     // none of it. Kept on a failed fetch: it is the one bound on the reads at
@@ -2861,6 +2930,214 @@ async fn lookup_by_handle(
         "registered": exists,
         "pubkey_ss58": serde_json::Value::Null,
     })))
+}
+
+/// Verifies a request to a signed route under either scheme: the session
+/// headers of authentication `/v2` when it carries `X-Warren-Session`, the
+/// `/v1` wallet signature otherwise. Reads nothing and spends nothing: the
+/// route gates the request, then admits it through [`admit_signed`].
+///
+/// # Errors
+/// The [`AuthError`] of the scheme's first failed check.
+fn authenticate(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    now_unix: u64,
+) -> Result<VerifiedRequest, AuthError> {
+    if let Some(session) = headers.get(HEADER_SESSION) {
+        let session = extract_session_headers(session, headers)?;
+        return state
+            .auth_v2
+            .verify_request(&session, method, path, body, now_unix);
+    }
+    verify_signed_request(
+        &extract_signed_headers(headers)?,
+        method,
+        path,
+        body,
+        now_unix,
+    )
+}
+
+/// How far the request's timestamp header is from `now_unix`, for the clock
+/// skew lines: a duration, never an identifier.
+fn header_drift(headers: &HeaderMap, now_unix: u64) -> u64 {
+    headers
+        .get(HEADER_TIMESTAMP)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(0, |timestamp| now_unix.abs_diff(timestamp))
+}
+
+/// Admits a verified request past the route's gate: a `/v1` signature is
+/// first held to [`V1Policy`] and to its account's key set, then the nonce
+/// is spent.
+///
+/// The key set read sits here, past the gate, rather than in
+/// [`authenticate`]: a wallet that costs nothing to mint is stopped by the
+/// gate (never paid, no forum link) and orders no read. It runs in `gate`,
+/// the bulkhead of the route's other reads, and an account found
+/// unregistered is answered from memory for a short while. A moved account
+/// is refused whatever the rule, the rollback included: its address now
+/// belongs to nobody.
+///
+/// A key set that cannot be read admits the signature: it is still a valid
+/// proof of the wallet, the routes that read only the forum database must
+/// not fall with the Warren one, and staff need the forum most during an
+/// outage. What that costs is a hybrid-only account accepted under `/v1`
+/// while the Warren database is unreachable.
+///
+/// # Errors
+/// [`AuthError::UpdateRequired`] for a `/v1` signature the rule refuses,
+/// [`AuthError::AccountClosed`] for a moved account, [`AuthError::Nonce`] as
+/// [`VerifiedRequest::admit`].
+async fn admit_signed(
+    state: &AppState,
+    request: &VerifiedRequest,
+    gate: &crate::gate::GateLimiter,
+) -> Result<Admitted, AuthError> {
+    if request.scheme == Scheme::V1 {
+        let policy = state.auth_v2.v1_policy;
+        if policy == V1Policy::RefuseAll {
+            return Err(AuthError::UpdateRequired);
+        }
+        if let Some(stored) = v1_key_set(state, &request.identity, gate).await {
+            if stored.closed {
+                return Err(AuthError::AccountClosed);
+            }
+            if stored.hybrid_only && policy == V1Policy::PerAccount {
+                return Err(AuthError::UpdateRequired);
+            }
+        }
+    }
+    request.admit(&state.nonces, now_unix())
+}
+
+/// The key set of the account behind a `/v1` signature, if it registered
+/// one and it could be read: `None` for an account with none, and for a
+/// read that failed or found its gate full.
+async fn v1_key_set(
+    state: &AppState,
+    identity: &crate::verify::VerifiedIdentity,
+    gate: &crate::gate::GateLimiter,
+) -> Option<crate::auth_v2::StoredKeySet> {
+    if state.gates.unregistered.holds(&identity.pubkey, now_unix()) {
+        return None;
+    }
+    let started = state.gates.unregistered.start_read();
+    match gate
+        .run(state.identity.key_set(&identity.pubkey_ss58))
+        .await
+    {
+        Ok(Ok(Some(stored))) if stored.kind == KeyHolder::Account.text_id() => Some(stored),
+        Ok(Ok(_)) => {
+            state
+                .gates
+                .unregistered
+                .record(identity.pubkey, started, now_unix());
+            None
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                kind = sqlx_error_kind(&err),
+                "key set lookup failed: wallet signature admitted"
+            );
+            None
+        }
+        Err(GateBusy) => None,
+    }
+}
+
+/// `POST /v2/auth/login`: an account's login signed by its registered key
+/// set, answered with a session at this broker's audience.
+///
+/// Unauthenticated, so everything that needs no database comes first (the
+/// body, the holder kind, the audience, the clock). The one read then runs
+/// in the open bulkhead, and its answer serves the account's next logins
+/// from memory for [`crate::auth_v2::KEY_SET_CACHE_SECS`]: a flood naming
+/// one account costs one read per window, and no budget per account exists
+/// for a stranger to spend in the account's place. The nonce is spent only
+/// by a login that verified.
+async fn auth_login(
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> Result<Response, AuthError> {
+    let now = now_unix();
+    let login = PendingLogin::parse(&body, now).map_err(|refusal| {
+        if refusal == LoginRefusal::Clock {
+            tracing::info!("auth login refused: client clock outside window");
+        } else {
+            tracing::debug!(?refusal, "auth login refused before any read");
+        }
+        AuthError::from(refusal)
+    })?;
+    let subject = login.subject();
+    let account = *login.address().id();
+    let stored = match state.auth_v2.key_sets.get(&account, now) {
+        Some(stored) => stored,
+        None => match state.gates.open.run(state.identity.key_set(&subject)).await {
+            Ok(Ok(stored)) => {
+                state.auth_v2.key_sets.put(account, stored.clone(), now);
+                stored
+            }
+            Ok(Err(err)) => {
+                tracing::error!(kind = sqlx_error_kind(&err), "key set lookup failed");
+                return Err(AuthError::Forum);
+            }
+            Err(GateBusy) => return Err(AuthError::Forum),
+        },
+    };
+    login.verify(stored.as_ref()).map_err(|refusal| {
+        match refusal {
+            LoginRefusal::Unreadable => {
+                tracing::error!("auth login refused: the stored key set does not decode");
+            }
+            LoginRefusal::Refused(reason) => {
+                tracing::debug!(reason = %reason, "auth login refused");
+            }
+            _ => tracing::info!(?refusal, "auth login refused"),
+        }
+        AuthError::from(refusal)
+    })?;
+    if !state
+        .nonces
+        .check_and_store(&subject, login.nonce_hex(), login.timestamp(), now_unix())
+    {
+        tracing::info!("auth login refused: nonce not admitted");
+        return Err(AuthError::Nonce);
+    }
+
+    let mut id = [0u8; crate::auth_v2::SESSION_ID_LEN];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut id);
+    let grant = state.auth_v2.grant(&login, id, now)?;
+    tracing::info!("auth login granted a session");
+    Ok((StatusCode::OK, Json(grant)).into_response())
+}
+
+/// The session headers of an authentication `/v2` request.
+fn extract_session_headers(
+    session: &axum::http::HeaderValue,
+    headers: &HeaderMap,
+) -> Result<SessionHeaders, AuthError> {
+    let text = |name: &str| -> Result<String, AuthError> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+            .ok_or(AuthError::Header)
+    };
+    let timestamp: u64 = text(HEADER_TIMESTAMP)?
+        .parse()
+        .map_err(|_| AuthError::Header)?;
+    SessionHeaders::parse(
+        session.to_str().map_err(|_| AuthError::Header)?,
+        text(HEADER_TAG)?,
+        timestamp,
+        text(HEADER_NONCE)?,
+    )
 }
 
 fn extract_signed_headers(headers: &HeaderMap) -> Result<SignedHeaders, AuthError> {

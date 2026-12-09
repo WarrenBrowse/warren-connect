@@ -104,10 +104,43 @@ pub enum AuthError {
     /// a retry can succeed.
     #[error("forum backend error")]
     Forum,
+    /// A `/v1` wallet signature from an account that registered a key set,
+    /// or from any account while the operator refuses `/v1` for all.
+    #[error("update_required")]
+    UpdateRequired,
+    /// An authentication `/v2` session past its expiry or unknown to this
+    /// process: the client logs in again.
+    #[error("session_expired")]
+    SessionExpired,
+    /// A `/v2` login for an account with no registered key set.
+    #[error("not_registered")]
+    NotRegistered,
+    /// A `/v2` login for an account that moved and is closed.
+    #[error("account_closed")]
+    AccountClosed,
+}
+
+impl AuthError {
+    /// The contract's machine-readable 401 this error is, if it is one.
+    fn auth_refusal(&self) -> Option<warren_contract::dto::AuthRefusal> {
+        use warren_contract::dto::AuthRefusal;
+        match self {
+            AuthError::UpdateRequired => Some(AuthRefusal::UpdateRequired),
+            AuthError::SessionExpired => Some(AuthRefusal::SessionExpired),
+            AuthError::NotRegistered => Some(AuthRefusal::NotRegistered),
+            AuthError::AccountClosed => Some(AuthRefusal::AccountClosed),
+            _ => None,
+        }
+    }
 }
 
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
+        // The authentication `/v2` refusals a client acts on (log in again,
+        // register, show "Update required"), in the contract's own body.
+        if let Some(refusal) = self.auth_refusal() {
+            return (StatusCode::UNAUTHORIZED, axum::Json(refusal)).into_response();
+        }
         // Frozen wire detail: the app and the forum theme match these exact
         // JSON error tokens.
         if matches!(self, AuthError::NotAuthor) {
