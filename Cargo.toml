@@ -20,9 +20,7 @@ unwrap_used = "deny"
 
 [dependencies]
 # Wire contract: SS58 codec + the frozen X-Warren canonical request format.
-# Pinned to the auth /v2 contract until it lands on main; back to
-# `branch = "main"` in the landing commit.
-warren-contract = { git = "https://github.com/WarrenBrowse/warren-contract.git", rev = "88e1e900da0c19b04725e5ed2190e8a75d565058" }
+warren-contract = { git = "https://github.com/WarrenBrowse/warren-contract.git", branch = "main" }
 ed25519-dalek = { version = "2", features = ["zeroize"] }
 hmac = "0.12"
 sha2 = "0.10"
