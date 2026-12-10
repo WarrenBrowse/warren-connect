@@ -339,13 +339,17 @@ struct PostStream {
 #[serde(untagged)]
 enum TagJson {
     Name(String),
-    Object { name: String },
+    Object { name: String, slug: Option<String> },
 }
 
 impl TagJson {
+    /// The tag's stable key. The object's `name` is localized for the
+    /// requesting user (content localization), its `slug` is not, and the
+    /// result is replayed verbatim by [`ForumApi::tag_logs_attached`].
     fn into_name(self) -> String {
         match self {
-            TagJson::Name(name) | TagJson::Object { name } => name,
+            TagJson::Name(name) => name,
+            TagJson::Object { name, slug } => slug.filter(|s| !s.is_empty()).unwrap_or(name),
         }
     }
 }
@@ -837,6 +841,24 @@ mod tests {
         let info = parse_topic(
             r#"{"title":"t","tags":[{"id":11,"name":"logs-attached","slug":"logs-attached"},
                 {"id":3,"name":"windows","slug":"windows"}],
+                "details":{"created_by":{"username":"a"}}}"#,
+        )
+        .expect("parses");
+        assert_eq!(
+            info.tags,
+            vec!["logs-attached".to_owned(), "windows".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_localized_tag_name_reads_as_its_slug() {
+        // The forum localizes tag names for the requesting user's locale
+        // (content localization, live since 2026.7): a French reader gets
+        // "journaux-joints" for logs-attached. Replaying that name on update
+        // would create a new tag and lose the real one, so the slug decides.
+        let info = parse_topic(
+            r#"{"title":"t","tags":[{"id":11,"name":"journaux-joints","slug":"logs-attached"},
+                {"id":3,"name":"fenêtres","slug":"windows"}],
                 "details":{"created_by":{"username":"a"}}}"#,
         )
         .expect("parses");
