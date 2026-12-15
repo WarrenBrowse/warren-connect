@@ -152,6 +152,7 @@ fn test_state(intake: Option<IntakeState>) -> Arc<AppState> {
         forum_api: None,
         intake,
         report: None,
+        notice: None,
     })
 }
 

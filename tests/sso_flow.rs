@@ -157,6 +157,7 @@ fn build_state(setup: Setup<'_>) -> Arc<AppState> {
             logs_limiter: RateLimiter::new(6, 30, 3_600),
             logins: Default::default(),
         }),
+        notice: None,
     })
 }
 

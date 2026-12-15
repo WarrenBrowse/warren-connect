@@ -73,6 +73,31 @@ async fn main() -> anyhow::Result<()> {
     let discourse_api_username =
         std::env::var("DISCOURSE_API_USERNAME").unwrap_or_else(|_| "system".into());
     let staff_group = std::env::var("WARREN_STAFF_GROUP").unwrap_or_else(|_| "staff".into());
+    // DSA art. 16 notices: the system client again, addressed to their own
+    // inbox when the operator names one, to the staff inbox otherwise.
+    let notice = if discourse_api_key.is_empty() {
+        tracing::warn!("DISCOURSE_API_KEY not set: DSA notice form disabled");
+        None
+    } else {
+        let notice_group = std::env::var("WARREN_NOTICE_GROUP")
+            .ok()
+            .map(|g| g.trim().to_owned())
+            .filter(|g| !g.is_empty())
+            .unwrap_or_else(|| staff_group.clone());
+        Some(warren_connect::routes::NoticeState {
+            api: ForumApi::new(
+                &discourse_url,
+                discourse_api_key.clone(),
+                discourse_api_username.clone(),
+                notice_group,
+            ),
+            limiter: warren_connect::intake::RateLimiter::new(
+                env_usize("NOTICE_MAX_PER_IP", 5),
+                env_usize("NOTICE_MAX_GLOBAL", 30),
+                3_600,
+            ),
+        })
+    };
     let forum_api = if discourse_api_key.is_empty() {
         tracing::warn!("DISCOURSE_API_KEY not set: attach-logs feature disabled");
         None
@@ -292,6 +317,7 @@ async fn main() -> anyhow::Result<()> {
         forum_api,
         intake,
         report,
+        notice,
     });
 
     // Retention: bound how long an inactive forum link (keyed hash + public

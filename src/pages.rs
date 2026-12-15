@@ -1119,6 +1119,267 @@ pub fn transparency_page(lang: Lang, nonce: &str) -> String {
     )
 }
 
+/// Escapes text for an HTML text node or a double-quoted attribute. Every
+/// value a notifier typed goes through it before it is echoed back.
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// What the notice form shows above its fields.
+#[derive(Debug, Clone, Copy)]
+pub enum NoticeBanner<'a> {
+    /// A blank form.
+    None,
+    /// The fields to fix, in form order.
+    Problems(&'a [crate::notice::Problem]),
+    /// The forum refused the delivery; the notice can be sent again as is.
+    Undelivered,
+}
+
+/// Why a notice was refused before its fields were read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeRefusal {
+    /// The body is over [`crate::notice::MAX_NOTICE_BODY`].
+    TooLarge,
+    /// The per-IP or the global budget is spent.
+    Busy,
+    /// The POST came from a page on another site.
+    CrossSite,
+    /// The form is not configured on this deployment.
+    Unavailable,
+}
+
+const NOTICE_FORM_STYLE: &str = r#"
+  body{max-width:40rem;margin:0 auto;padding:2.5rem 1.25rem 4rem;}
+  .brand{display:block;margin-bottom:.2rem;}
+  h1{font-size:1.8rem;margin:.4rem 0 1rem;}
+  form{margin:1.6rem 0;}
+  label{display:block;font-weight:600;margin:1.2rem 0 .3rem;}
+  input[type=url],input[type=text],input[type=email],textarea{width:100%;font:inherit;
+    padding:.55rem .7rem;border:1px solid var(--border);border-radius:8px;background:var(--card);
+    color:var(--fg);}
+  textarea{min-height:10rem;resize:vertical;}
+  .hint{color:var(--muted);font-size:.85rem;margin:.3rem 0 0;}
+  fieldset{border:1px solid var(--border);border-radius:10px;padding:.4rem 1rem 1rem;margin:1.4rem 0 0;}
+  legend{font-weight:600;padding:0 .3rem;}
+  label.check{display:flex;gap:.6rem;align-items:flex-start;font-weight:400;}
+  label.check input{margin-top:.35rem;flex:none;}
+  button{margin-top:1.6rem;font:inherit;font-weight:600;padding:.7rem 1.4rem;border:0;
+    border-radius:10px;background:var(--primary);color:var(--primary-fg);cursor:pointer;}
+  button:hover{background:var(--primary-hover);}
+  .alert{border:1px solid var(--primary);border-radius:10px;padding:.6rem 1rem;
+    background:var(--card);}
+  .alert ul{margin:.3rem 0 .4rem;padding-left:1.2rem;}
+"#;
+
+/// The DSA art. 16 notice form, blank or filled with what the notifier
+/// typed. Works without a script: the browser's own field checks cover what
+/// they can, the server the rest (the name and the email depend on the CSAM
+/// box, which no HTML attribute can express).
+#[must_use]
+pub fn notice_page(
+    lang: Lang,
+    form: &crate::notice::NoticeForm,
+    banner: NoticeBanner<'_>,
+    nonce: &str,
+) -> String {
+    use crate::notice::{MAX_EMAIL_CHARS, MAX_EXPLANATION_CHARS, MAX_NAME_CHARS, MAX_URL_CHARS};
+    use crate::notice::{MIN_EXPLANATION_CHARS, Problem};
+
+    let s = lang.strings();
+    let banner = match banner {
+        NoticeBanner::None => String::new(),
+        NoticeBanner::Undelivered => {
+            format!(
+                r#"<div class="alert" role="alert"><p>{}</p></div>"#,
+                s.n_undelivered
+            )
+        }
+        NoticeBanner::Problems(problems) => {
+            let items: String = problems
+                .iter()
+                .map(|p| {
+                    let text = match p {
+                        Problem::Url => s.n_err_url,
+                        Problem::Explanation => s.n_err_expl,
+                        Problem::Name => s.n_err_name,
+                        Problem::Email => s.n_err_email,
+                        Problem::GoodFaith => s.n_err_good_faith,
+                    };
+                    format!("<li>{text}</li>")
+                })
+                .collect();
+            format!(
+                r#"<div class="alert" role="alert"><p><strong>{}</strong></p><ul>{items}</ul></div>"#,
+                s.n_err_heading
+            )
+        }
+    };
+    let checked = |on: bool| if on { " checked" } else { "" };
+    format!(
+        r##"<!doctype html>
+<html lang="{code}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{tab}</title>
+<style nonce="{nonce}">{style}{form_style}</style>
+</head>
+<body>
+<span class="brand">Warren</span>
+<div class="label">{label}</div>
+<h1>{heading}</h1>
+<p>{intro}</p>
+{banner}
+<form method="post" action="/notice" accept-charset="utf-8">
+<label for="content_url">{url_label}</label>
+<input id="content_url" name="content_url" type="url" required maxlength="{max_url}" value="{url}" aria-describedby="content_url_hint">
+<p class="hint" id="content_url_hint">{url_hint}</p>
+<label for="explanation">{expl_label}</label>
+<textarea id="explanation" name="explanation" required minlength="{min_expl}" maxlength="{max_expl}" rows="8" aria-describedby="explanation_hint">{explanation}</textarea>
+<p class="hint" id="explanation_hint">{expl_hint}</p>
+<fieldset>
+<legend>{identity_legend}</legend>
+<p class="hint">{identity_hint}</p>
+<label for="name">{name_label}</label>
+<input id="name" name="name" type="text" maxlength="{max_name}" autocomplete="name" value="{name}">
+<label for="email">{email_label}</label>
+<input id="email" name="email" type="email" maxlength="{max_email}" autocomplete="email" value="{email}">
+<label class="check"><input type="checkbox" name="csam" value="yes"{csam}><span>{csam_label}</span></label>
+</fieldset>
+<label class="check"><input type="checkbox" name="good_faith" value="yes" required{good_faith}><span>{good_faith_label}</span></label>
+<button type="submit">{submit}</button>
+</form>
+<p class="muted">{after}</p>
+<p class="muted">{privacy}</p>
+<hr class="rule">
+<p class="tagline">{tagline}</p>
+</body>
+</html>"##,
+        code = lang.code(),
+        tab = s.n_tab,
+        style = STYLE,
+        form_style = NOTICE_FORM_STYLE,
+        label = s.a_label,
+        heading = s.n_heading,
+        intro = s.n_intro,
+        url_label = s.n_url_label,
+        max_url = MAX_URL_CHARS,
+        url = escape_html(&form.content_url),
+        url_hint = s.n_url_hint,
+        expl_label = s.n_expl_label,
+        min_expl = MIN_EXPLANATION_CHARS,
+        max_expl = MAX_EXPLANATION_CHARS,
+        explanation = escape_html(&form.explanation),
+        expl_hint = s.n_expl_hint,
+        identity_legend = s.n_identity_legend,
+        identity_hint = s.n_identity_hint,
+        name_label = s.n_name_label,
+        max_name = MAX_NAME_CHARS,
+        name = escape_html(&form.name),
+        email_label = s.n_email_label,
+        max_email = MAX_EMAIL_CHARS,
+        email = escape_html(&form.email),
+        csam = checked(form.csam()),
+        csam_label = s.n_csam_label,
+        good_faith = checked(form.good_faith()),
+        good_faith_label = s.n_good_faith_label,
+        submit = s.n_submit,
+        after = s.n_after,
+        privacy = s.n_privacy,
+        tagline = s.tagline,
+    )
+}
+
+/// The receipt: the reference, and where the decision will go. The email is
+/// the notifier's own, echoed escaped on a page served `no-store`.
+#[must_use]
+pub fn notice_receipt_page(
+    lang: Lang,
+    reference: &str,
+    email: Option<&str>,
+    nonce: &str,
+) -> String {
+    let s = lang.strings();
+    let answer = match email {
+        Some(email) => s.n_done_email.replace(
+            "{email}",
+            &format!("<strong>{}</strong>", escape_html(email)),
+        ),
+        None => s.n_done_no_email.to_owned(),
+    };
+    notice_card(
+        lang,
+        s.n_done_heading,
+        &format!(
+            "<p>{ref_label}</p>\n  <p><code>{reference}</code></p>\n  <p>{keep}</p>\n  <p>{answer}</p>",
+            ref_label = s.n_done_ref,
+            reference = escape_html(reference),
+            keep = s.n_done_keep,
+        ),
+        nonce,
+    )
+}
+
+/// A notice refused before its fields were read, with the other way to send
+/// it.
+#[must_use]
+pub fn notice_refusal_page(lang: Lang, refusal: NoticeRefusal, nonce: &str) -> String {
+    let s = lang.strings();
+    let body = match refusal {
+        NoticeRefusal::TooLarge => format!("<p>{}</p>\n  <p>{}</p>", s.n_too_large, s.n_back_hint),
+        NoticeRefusal::Busy => format!("<p>{}</p>\n  <p>{}</p>", s.n_busy, s.n_back_hint),
+        NoticeRefusal::CrossSite => format!(
+            r#"<p>{}</p>
+  <p><a href="/notice">{}</a></p>"#,
+            s.n_cross_site, s.n_back
+        ),
+        NoticeRefusal::Unavailable => format!("<p>{}</p>", s.n_unavailable),
+    };
+    notice_card(lang, s.n_refused_heading, &body, nonce)
+}
+
+fn notice_card(lang: Lang, heading: &str, body: &str, nonce: &str) -> String {
+    format!(
+        r##"<!doctype html>
+<html lang="{code}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{tab}</title>
+<style nonce="{nonce}">{style}{notice}</style>
+</head>
+<body>
+<div class="card">
+  <span class="brand">Warren</span>
+  <div class="spark">&#10022;</div>
+  <h1>{heading}</h1>
+  {body}
+  <hr class="rule">
+  <p class="tagline">{tagline}</p>
+</div>
+</body>
+</html>"##,
+        code = lang.code(),
+        tab = lang.strings().n_tab,
+        style = STYLE,
+        notice = NOTICE_STYLE,
+        tagline = lang.strings().tagline,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

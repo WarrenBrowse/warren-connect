@@ -49,8 +49,8 @@ forum-specific rules.
 > contenus qui incitent à utiliser Warren pour commettre une infraction.
 >
 > Tout le monde peut signaler un contenu par le bouton « Signaler » ou par le
-> formulaire de signalement (lien). Chaque signalement reçoit un accusé de
-> réception. L'équipe Warren examine le signalement avec diligence et
+> formulaire de signalement (https://connect.warrenbrowse.com/notice). Chaque
+> signalement reçoit un accusé de réception. L'équipe Warren examine le signalement avec diligence et
 > objectivité, et informe son auteur de la décision.
 >
 > L'équipe peut retirer un contenu, le masquer, ou suspendre un compte du
@@ -76,7 +76,7 @@ forum-specific rules.
 > advertising; content that encourages using Warren to commit an offence.
 >
 > Anyone can report content with the "Flag" button or the reporting form
-> (link). Every report is acknowledged. The Warren team reviews it diligently
+> (https://connect.warrenbrowse.com/notice). Every report is acknowledged. The Warren team reviews it diligently
 > and objectively and tells the reporter what it decided.
 >
 > The team may remove or hide content, or suspend a forum account. The
@@ -103,8 +103,8 @@ forum-specific rules.
 > Warren pentru a comite o infracțiune.
 >
 > Oricine poate semnala un conținut prin butonul „Semnalează" sau prin
-> formularul de semnalare (link). Fiecare semnalare primește o confirmare de
-> primire. Echipa Warren o examinează cu diligență și obiectivitate și îi
+> formularul de semnalare (https://connect.warrenbrowse.com/notice). Fiecare
+> semnalare primește o confirmare de primire. Echipa Warren o examinează cu diligență și obiectivitate și îi
 > comunică autorului decizia.
 >
 > Echipa poate elimina sau ascunde un conținut ori suspenda un cont de pe
@@ -120,7 +120,8 @@ forum-specific rules.
 
 ## 3. Notice-and-action form (art. 16)
 
-A public form, reachable without an account, linked from the forum footer and
+A public form, reachable without an account at
+`https://connect.warrenbrowse.com/notice`, linked from the forum footer and
 from the terms. Discourse's own "Flag" button stays available to members; the
 form covers non-members and every report that must carry the art. 16(2)
 elements.
@@ -137,20 +138,50 @@ Fields (art. 16(2)):
 
 Handling:
 
-1. Automatic acknowledgement to the notifier's email (art. 16(4)).
-2. Each notice lands in a staff-only queue (a Discourse group inbox or the
-   `abuse@` mailbox), with the date and the decision taken, and nothing about
-   the notifier beyond what the notice holds.
+1. Each notice lands in a staff-only Discourse group inbox as one private
+   message titled `DSA notice DSA-XXXXXXXX`: the reference, the UTC date of
+   receipt and the notice fields, and nothing about the notifier beyond what
+   the notice holds. The decision is recorded as a reply in that message,
+   with its date.
+2. The gérant acknowledges receipt by email from legal@warrenbrowse.com
+   without delay (art. 16(4)). The message shows the notifier's email and
+   the acknowledgement text, ready to send.
 3. The gérant decides (report v1.3, section 1). Notices are processed in a
    timely, diligent, non-arbitrary and objective manner (art. 16(6)).
-4. The notifier is told the decision and the available redress (art. 16(5)).
+4. The gérant sends the notifier the decision and the available redress from
+   legal@warrenbrowse.com (art. 16(5)), with the decision template the
+   message carries. A notice sent under the child sexual abuse exception
+   without an email gets neither email.
 5. Notices and decisions are kept 12 months, as the deposited logs, then
-   deleted.
+   deleted: the message carries a Discourse deletion timer 365 days out.
 
-Implementation choice still to make by the person building it: a page on
-`warren-connect` (which already serves forms without a tracking surface) or
-the website. Either way the form loads nothing from a third party, like the
-rest of the forum.
+Implementation: the form is served by `warren-connect` (`GET /notice` and
+`POST /notice`, `src/notice.rs`), from v0.18.6, in English, French and
+Romanian after the browser's `Accept-Language`. It loads nothing from a third
+party, sets no cookie and runs no script. Its content policy allows a form
+post to its own origin only, and a POST sent from another site's page is
+refused. No field of a notice reaches a log line. warren-connect has no SMTP
+and none is added: the gérant sends every email to a notifier, the
+acknowledgement and the decision, from legal@warrenbrowse.com. Budgets:
+`NOTICE_MAX_PER_IP` (5 per hour) and `NOTICE_MAX_GLOBAL` (30 per hour); a
+notice refused for a missing or malformed field gives its slot back. When a
+notice cannot be taken or delivered (budget spent, forum down, form
+disabled), the page names legal@warrenbrowse.com as the other way to send
+it.
+
+To put it live (operator):
+
+1. Deploy warren-connect v0.18.6 or later.
+2. Add `/notice` to the `@intake` matcher of the `connect.warrenbrowse.com`
+   vhost in `/srv/warren/Caddyfile`, and in its mirror
+   `warren-stack/docs/Caddyfile.common-host` in the same change, so the
+   per-IP budget sees the client IP. Until then every notifier shares one
+   budget of 5 notices per hour.
+3. Optionally set `WARREN_NOTICE_GROUP` to a dedicated staff-only group the
+   API user may message. Unset, the notices go to the staff group
+   (`WARREN_STAFF_GROUP`) next to the log messages.
+4. Link the URL from the forum footer, and publish the terms of section 2,
+   which carry it.
 
 ## 4. Statement of reasons template (art. 17)
 

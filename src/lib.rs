@@ -38,6 +38,7 @@ pub mod handle;
 pub mod i18n;
 pub mod intake;
 pub mod nonces;
+pub mod notice;
 pub mod notifications;
 pub mod pages;
 pub mod report;

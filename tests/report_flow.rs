@@ -411,6 +411,7 @@ fn state_with_nonces(
         forum_api,
         intake: None,
         report,
+        notice: None,
     })
 }
 

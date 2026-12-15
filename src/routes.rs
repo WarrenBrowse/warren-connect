@@ -86,6 +86,8 @@ pub struct AppState {
     pub intake: Option<IntakeState>,
     /// In-app bug reports; `None` disables the report endpoint (503).
     pub report: Option<ReportState>,
+    /// The DSA notice form; `None` answers 503 with the legal address.
+    pub notice: Option<NoticeState>,
 }
 
 /// Whether `POST /v1/forum/login` still accepts the approval form that
@@ -256,6 +258,14 @@ pub struct IntakeState {
     pub ticket: TicketKey,
 }
 
+/// Everything the DSA notice form needs; absent = the form answers 503.
+pub struct NoticeState {
+    /// Discourse client whose staff group is the notice inbox.
+    pub api: ForumApi,
+    /// Per-IP + global sliding-window limiter, the intake's.
+    pub limiter: crate::intake::RateLimiter,
+}
+
 fn now_unix() -> u64 {
     // Truncation is fine until year 292 billion.
     chrono::Utc::now().timestamp().max(0) as u64
@@ -303,6 +313,16 @@ fn content_security_policy(nonce: &str) -> String {
     )
 }
 
+/// Content-Security-Policy of the notice form pages: no script at all, and
+/// the one form may post to this origin only. The other pages keep
+/// `form-action 'none'` because none of them carries a form.
+fn notice_security_policy(nonce: &str) -> String {
+    format!(
+        "default-src 'none'; style-src 'nonce-{nonce}'; base-uri 'none'; \
+         form-action 'self'; frame-ancestors 'none'"
+    )
+}
+
 /// A per-response CSP nonce: 16 bytes of OS entropy, hex.
 fn csp_nonce() -> String {
     use rand::RngCore as _;
@@ -317,13 +337,22 @@ fn csp_nonce() -> String {
 /// attach pages put theirs in the markup, and a stored copy would leave that
 /// capability in the browser cache after the login is over.
 fn html_page(render: impl FnOnce(&str) -> String, cacheable: bool) -> Response {
+    html_page_with(render, cacheable, content_security_policy)
+}
+
+/// [`html_page`] under another policy.
+fn html_page_with(
+    render: impl FnOnce(&str) -> String,
+    cacheable: bool,
+    policy: fn(&str) -> String,
+) -> Response {
     let nonce = csp_nonce();
     let body = render(&nonce);
     let mut response = Html(body).into_response();
     let headers = response.headers_mut();
     headers.insert(
         axum::http::header::CONTENT_SECURITY_POLICY,
-        content_security_policy(&nonce)
+        policy(&nonce)
             .parse()
             .expect("the policy is ASCII by construction"),
     );
@@ -488,6 +517,9 @@ pub fn router(state: Arc<AppState>) -> axum::Router {
         .merge(attach_api)
         .merge(intake_api)
         .route("/transparency", get(transparency))
+        // The POST takes a raw `Request` and caps the body itself, after the
+        // limiter, like the intake (`notice::MAX_NOTICE_BODY`).
+        .route("/notice", get(notice_form).post(notice_submit))
         .route("/internal/by-pubkey/{ss58}", get(lookup_by_pubkey))
         .route("/internal/by-handle/{username}", get(lookup_by_handle))
         .route("/internal/forum/digest", get(forum_digest))
@@ -2684,30 +2716,40 @@ async fn guest_body(
     request: axum::extract::Request,
     limiter: &crate::intake::RateLimiter,
 ) -> Result<axum::body::Bytes, AuthError> {
-    let headers = request.headers();
-    if !is_json(headers) {
+    if !is_json(request.headers()) {
         return Err(AuthError::InvalidIntake);
     }
-    // Refuse an over-cap body on its declared length alone, before reading a
-    // single byte of it.
-    let declared_len = headers
+    let client_ip = intake_client_ip(request.headers());
+    capped_body(request, limiter, client_ip, MAX_INTAKE_BODY).await
+}
+
+/// The body of a public request, under `cap`, charged to `client_ip`'s
+/// budget: the declared length is refused before a byte is read, the
+/// limiter runs before buffering, then the read itself is bounded again.
+async fn capped_body(
+    request: axum::extract::Request,
+    limiter: &crate::intake::RateLimiter,
+    client_ip: Option<std::net::IpAddr>,
+    cap: usize,
+) -> Result<axum::body::Bytes, AuthError> {
+    let declared_len = request
+        .headers()
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok());
-    if declared_len.is_some_and(|len| len > MAX_INTAKE_BODY) {
+    if declared_len.is_some_and(|len| len > cap) {
         return Err(AuthError::PayloadTooLarge);
     }
-    let client_ip = intake_client_ip(headers);
 
     // Rate-limit before buffering, not just before parsing: attachments took
-    // the cap from 32 KiB to megabytes, and admitting the body first would
-    // let one unlimited sender make this service allocate that much per
-    // request. Past the limit nothing is read at all.
+    // the intake cap from 32 KiB to megabytes, and admitting the body first
+    // would let one unlimited sender make this service allocate that much
+    // per request. Past the limit nothing is read at all.
     limiter.admit(client_ip, now_unix())?;
 
     // A body that outgrows the cap without declaring it (chunked) dies here
     // instead. The pre-check above makes the size the only realistic cause.
-    axum::body::to_bytes(request.into_body(), MAX_INTAKE_BODY)
+    axum::body::to_bytes(request.into_body(), cap)
         .await
         .map_err(|_| AuthError::PayloadTooLarge)
 }
@@ -2853,6 +2895,141 @@ fn dead_topic(err: forum_api::ForumApiError) -> AuthError {
         } => AuthError::InvalidTicket,
         other => other.into(),
     }
+}
+
+/// A notice page under the form policy. `cacheable` is false for anything
+/// carrying what a notifier typed.
+fn notice_html(
+    status: StatusCode,
+    render: impl FnOnce(&str) -> String,
+    cacheable: bool,
+) -> Response {
+    let mut page = html_page_with(render, cacheable, notice_security_policy);
+    *page.status_mut() = status;
+    page
+}
+
+fn notice_refusal(lang: crate::i18n::Lang, refusal: pages::NoticeRefusal) -> Response {
+    let status = match refusal {
+        pages::NoticeRefusal::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        pages::NoticeRefusal::Busy => StatusCode::TOO_MANY_REQUESTS,
+        pages::NoticeRefusal::CrossSite => StatusCode::FORBIDDEN,
+        pages::NoticeRefusal::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    notice_html(
+        status,
+        |nonce| pages::notice_refusal_page(lang, refusal, nonce),
+        false,
+    )
+}
+
+/// `GET /notice`: the DSA art. 16 form. Nothing in it is per request but the
+/// nonce, so it may be cached with its policy.
+async fn notice_form(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let lang = crate::i18n::Lang::from_accept_language(accept_language(&headers));
+    if state.notice.is_none() {
+        return notice_refusal(lang, pages::NoticeRefusal::Unavailable);
+    }
+    notice_html(
+        StatusCode::OK,
+        |nonce| {
+            pages::notice_page(
+                lang,
+                &crate::notice::NoticeForm::default(),
+                pages::NoticeBanner::None,
+                nonce,
+            )
+        },
+        true,
+    )
+}
+
+/// `POST /notice`: one notice, one PM to the notice inbox, a receipt.
+///
+/// The form posts without a script, so no JSON media type can stand as the
+/// CSRF boundary the intake uses: `Sec-Fetch-Site` does. A browser that
+/// sends it and says the POST came from another site is refused; one that
+/// sends none is a browser too old to say, or no browser at all, and neither
+/// lets a page file a notice through somebody else. The body cap is applied
+/// here, after the limiter, as the intake does (repo rule: every route with
+/// a body states its own limit).
+async fn notice_submit(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+) -> Response {
+    let headers = request.headers();
+    let lang = crate::i18n::Lang::from_accept_language(accept_language(headers));
+    let Some(notice) = state.notice.as_ref() else {
+        return notice_refusal(lang, pages::NoticeRefusal::Unavailable);
+    };
+    if sec_fetch_site(headers).is_some_and(|site| site != "same-origin") {
+        return notice_refusal(lang, pages::NoticeRefusal::CrossSite);
+    }
+    let client_ip = intake_client_ip(headers);
+    let body = match capped_body(
+        request,
+        &notice.limiter,
+        client_ip,
+        crate::notice::MAX_NOTICE_BODY,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(AuthError::RateLimited) => return notice_refusal(lang, pages::NoticeRefusal::Busy),
+        Err(_) => return notice_refusal(lang, pages::NoticeRefusal::TooLarge),
+    };
+
+    let form = crate::notice::NoticeForm::parse(&body);
+    let valid = match crate::notice::validate(&form) {
+        Ok(valid) => valid,
+        Err(problems) => {
+            // Fixing a field is the same notice, so it gives its slot back:
+            // only a notice that reaches the inbox counts.
+            notice.limiter.release(&client_ip);
+            return notice_html(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                |nonce| {
+                    pages::notice_page(lang, &form, pages::NoticeBanner::Problems(&problems), nonce)
+                },
+                false,
+            );
+        }
+    };
+
+    let reference = crate::notice::reference();
+    let received = chrono::Utc::now();
+    let delivered = notice
+        .api
+        .create_staff_pm(
+            &crate::notice::pm_title(&reference),
+            &crate::notice::pm_raw(&valid, &reference, received),
+        )
+        .await;
+    let pm_topic = match delivered {
+        Ok(pm_topic) => pm_topic,
+        Err(err) => {
+            // The Display is the operation and the status, never a body.
+            tracing::error!(error = %err, "dsa notice not delivered");
+            return notice_html(
+                StatusCode::BAD_GATEWAY,
+                |nonce| pages::notice_page(lang, &form, pages::NoticeBanner::Undelivered, nonce),
+                false,
+            );
+        }
+    };
+    let delete_at = received + chrono::Duration::days(crate::notice::NOTICE_RETENTION_DAYS);
+    if let Err(err) = notice.api.schedule_deletion(pm_topic, delete_at).await {
+        // The notice reached the inbox: a missing timer leaves a manual
+        // deletion to do, and must not turn a delivered notice into an error.
+        tracing::warn!(error = %err, "dsa notice delivered without its deletion timer");
+    }
+    // The reference is random; nothing the notifier typed is logged.
+    tracing::info!(reference = %reference, "dsa notice delivered to the notice inbox");
+    notice_html(
+        StatusCode::OK,
+        |nonce| pages::notice_receipt_page(lang, &reference, valid.email.as_deref(), nonce),
+        false,
+    )
 }
 
 async fn transparency(headers: HeaderMap) -> Response {

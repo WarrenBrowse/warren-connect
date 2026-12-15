@@ -282,6 +282,7 @@ fn build_state(
         forum_api,
         intake: None,
         report: None,
+        notice: None,
     })
 }
 

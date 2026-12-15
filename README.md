@@ -40,6 +40,8 @@ Design record and runbook: `warren-core/docs/55-FORUM-DISCOURSE-SUPPORT.md`
 | `GET /internal/by-handle/{username}` | Support lookup (bearer): the wallet behind a handle |
 | `GET /internal/forum/digest` | Unsigned broadcast activity digest (bearer): one unread count per anonymous slot, consumed and signed by warren-core |
 | `GET /transparency` | Public what-we-can-and-cannot-see page |
+| `GET /notice` | Public DSA art. 16 notice form (EN/FR/RO by `Accept-Language`), no account, no script, no cookie |
+| `POST /notice` | The form's submission (urlencoded, 128 KiB cap): one private message to the notice inbox, then a receipt page with the reference |
 | `GET /healthz` | Liveness |
 
 Staff is an allowlist of Warren pubkeys configured in `WARREN_ADMIN_PUBKEYS`: a
@@ -68,6 +70,9 @@ warren-admin.
 | `DISCOURSE_API_KEY` | Discourse admin API key; empty disables the attach-logs feature (its endpoints return 503) |
 | `DISCOURSE_API_USERNAME` | acting API user, default `system` |
 | `WARREN_STAFF_GROUP` | group receiving the log PMs, default `staff` |
+| `WARREN_NOTICE_GROUP` | group receiving the DSA notices, default `WARREN_STAFF_GROUP`; the notice form needs `DISCOURSE_API_KEY` and answers 503 without it |
+| `NOTICE_MAX_PER_IP` | DSA notices admitted per IP and per hour, default 5 (a notice refused for a missing or malformed field gives its slot back) |
+| `NOTICE_MAX_GLOBAL` | DSA notices admitted in total per hour, default 30 |
 | `WARREN_ADMIN_PUBKEYS` | forum staff wallets, comma-separated SS58; empty means no staff |
 | `WARREN_CONNECT_LEGACY_APPROVAL` | `allow` accepts the login approval form that predates the completion code from wallets that are not staff; unset or `deny` refuses it; any other value refuses to start. Staff status for this gate also reads `DISCOURSE_DATABASE_URL_RO`, and unset or unreadable counts as staff |
 | `DISCOURSE_INTAKE_CATEGORY_ID` | category id (u64) for guest intake topics; unset disables the intake endpoint (503) |
@@ -131,6 +136,21 @@ lock a reporter out of a conversation, and a mistyped code costs one slot
 rather than a whole report budget. **Caddy must hand this route the real
 client IP like `/v1/help/intake`**, or every visitor worldwide shares one
 bucket.
+
+DSA notice form (`/notice`): anyone can report forum content they consider
+illegal, with the art. 16(2) elements: the content link, the explanation, a
+name and an email (both optional when the notifier ticks that the notice
+concerns child sexual abuse material, Directive 2011/93/EU), and the
+good-faith statement. Each notice becomes one private message from the API
+user to `WARREN_NOTICE_GROUP`, carrying those fields, the UTC date and a
+random `DSA-XXXXXXXX` reference, nothing about the transport, plus the steps
+and the two email templates the gérant sends from `legal@warrenbrowse.com`
+(this service has no mail). The PM gets a Discourse deletion timer 365 days
+out. The page posts without a script, so the CSRF boundary is
+`Sec-Fetch-Site`: anything but `same-origin` is refused, and its CSP allows
+`form-action 'self'` and nothing else. **Caddy must hand `/notice` the real
+client IP like `/v1/help/intake`**, or every notifier shares one bucket.
+Kit and procedure: `docs/FORUM-DSA-HOSTING-KIT.md` section 3.
 
 The attach-logs flow (topic mode): a topic author opens `/attach?topic=<id>`,
 the page deep-links `warren://attach-logs?sid=...&topic=...&host=...` into the
